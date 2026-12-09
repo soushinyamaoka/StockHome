@@ -25,7 +25,11 @@ export default {
     // SDK55 で Legacy Architecture 対応が廃止され New Architecture が必須化されたため、
     // このフラグは意味を持たなくなった（常にNew Architectureで動く）。設定として削除。
     scheme: "stockhome",
+    // アイコン（案C: 棚の日用品と、減った1個を点線で表す）。元の図は assets/source/*.svg
+    // Android はAPKに埋め込まれるため、変更はAPKの再ビルドで反映される（EAS Update では変わらない）
+    icon: "./assets/icon.png",
     splash: {
+      image: "./assets/splash-icon.png",
       resizeMode: "contain",
       backgroundColor: "#F6F0E3",
     },
@@ -38,6 +42,10 @@ export default {
       ...(IS_DEV ? { infoPlist: { NSAppTransportSecurity: { NSAllowsArbitraryLoads: true } } } : {}),
     },
     android: {
+      adaptiveIcon: {
+        foregroundImage: "./assets/adaptive-icon.png",
+        backgroundColor: "#F6F0E3",
+      },
       package: IS_DEV ? "com.example.stockhome.dev" : "com.example.stockhome",
       // FCM 設定（プッシュ通知の配信に必要）。Android APIキーを含むため gitignore 済みで、
       // EAS ビルド時はファイル環境変数 GOOGLE_SERVICES_JSON から注入される。
