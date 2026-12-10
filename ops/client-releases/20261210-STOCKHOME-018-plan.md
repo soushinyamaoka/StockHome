@@ -6,7 +6,7 @@ record_type: client_release
 
 app: stockhome
 
-status: planned（app owner承認待ち）
+status: approved（実施中）
 
 created_by: Claude
 
@@ -59,8 +59,8 @@ related_notice_id: なし（mobileのみ。API・VPSの変更なし）
 
 ## Approval
 
-- app owner: 未承認
+- app owner: 2026-12-10、このチャットでAPK再ビルド・上書きインストール・`android-internal`への配信（`preview`環境、iOS対象外）とrollback先を提示し、「良いです」の承認を受領
 
 ## 実施結果
 
-（未実施）
+- 実施前に `env:list preview` で `EXPO_PUBLIC_API_BASE_URL`・`EXPO_PUBLIC_NOTICES_FEED_URL`・`GOOGLE_SERVICES_JSON` の存在を確認（値は表示していない）
