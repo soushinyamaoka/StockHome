@@ -6,7 +6,7 @@ record_type: client_release
 
 app: stockhome
 
-status: approved（実施中）
+status: delivered（2026-12-10、配信済み。利用者端末でのインストール・アイコン確認待ち）
 
 created_by: Claude
 
@@ -64,3 +64,13 @@ related_notice_id: なし（mobileのみ。API・VPSの変更なし）
 ## 実施結果
 
 - 実施前に `env:list preview` で `EXPO_PUBLIC_API_BASE_URL`・`EXPO_PUBLIC_NOTICES_FEED_URL`・`GOOGLE_SERVICES_JSON` の存在を確認（値は表示していない）
+- APK build: `eas build --profile android-internal --platform android`
+  - build ID `32916fd7-bab9-4585-9226-b1ab104fba37`、SDK 58.0.0、runtime `exposdk:58.0.0`、channel `android-internal`、version code 1、
+    commit `c5737f6`（mobileソースは`54b8857`と同一）
+  - インストールURL: `https://expo.dev/accounts/soushin.yamaoka/projects/stockhome/builds/32916fd7-bab9-4585-9226-b1ab104fba37`
+- OTA: `eas update --branch android-internal --environment preview --platform android`
+  - group `f92e8c76-cd3c-4b24-9ab7-c98a0af2aff3`（Android update `01a25d5e-026e-75c3-b91a-c9e429d0c216`）、runtime `exposdk:58.0.0`
+  - EAS記録のcommit `c5737f6*`（`*`は未追跡の`ops/production-db-operations/`によるもの）
+- bundle確認: ローカルbundle（Android hbc）に`stockhome.homehub-tools.dedyn.io`・`console.homehub-tools.dedyn.io`が各1件、`10.0.2.2:4002`が0件。配信直後に`GET /health` 200
+- 利用者端末での確認: 未（インストール後に記録する）
+- production API、DB、GAS、VPS設定の変更はなし
