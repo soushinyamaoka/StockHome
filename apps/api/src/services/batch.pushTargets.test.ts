@@ -106,3 +106,62 @@ test('プッシュが誰にも受け付けられなかった夜の分は、翌�
     await s.cleanup();
   }
 });
+
+// 2人目の通知先を追加し、端末ごとの応答を差し替えて夜間バッチを流す
+async function withTwoRecipients(
+  secondHasDevice: boolean,
+  run: (s: Awaited<ReturnType<typeof createScope>>, respond: (first: boolean, second: boolean) => void) => Promise<void>
+) {
+  const s = await createScope();
+  const second = await prisma.user.create({
+    data: { email: `push-second-${s.tag}@example.invalid`, name: 'test2', passwordHash: 'x' },
+  });
+  await prisma.householdMember.create({
+    data: { householdId: s.householdId, userId: second.id, role: 'member' },
+  });
+  const firstToken = `ExponentPushToken[first-${s.tag}]`;
+  const secondToken = `ExponentPushToken[second-${s.tag}]`;
+  const device = (userId: string, expoPushToken: string) =>
+    prisma.pushDevice.create({ data: { householdId: s.householdId, userId, expoPushToken, platform: 'android' } });
+  await device(s.userId, firstToken);
+  if (secondHasDevice) await device(second.id, secondToken);
+
+  const originalFetch = globalThis.fetch;
+  let okByToken = new Map<string, boolean>();
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    const messages = JSON.parse(String(init?.body)) as { to: string }[];
+    const data = messages.map((m) =>
+      okByToken.get(m.to) ? { status: 'ok' } : { status: 'error', details: { error: 'MessageRateExceeded' } }
+    );
+    return new Response(JSON.stringify({ data }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await run(s, (first, sec) => {
+      okByToken = new Map([[firstToken, first], [secondToken, sec]]);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    await s.cleanup();
+    await prisma.user.delete({ where: { id: second.id } });
+  }
+}
+
+test('通知先Aが全失敗し、通知先Bに端末が無いときは、翌晩もう一度対象になる（SH030-B01）', async () => {
+  await withTwoRecipients(false, async (s, respond) => {
+    respond(false, false);
+    assert.equal(await s.newAlerts(), 1);
+    respond(true, false);
+    assert.equal(await s.newAlerts(), 1);
+    assert.equal(await s.newAlerts(), 0);
+  });
+});
+
+test('端末のある通知先が全員失敗したときは再送し、1人でも受理されれば再送しない（SH030-B01）', async () => {
+  await withTwoRecipients(true, async (s, respond) => {
+    respond(false, false);
+    assert.equal(await s.newAlerts(), 1);
+    respond(false, true);
+    assert.equal(await s.newAlerts(), 1);
+    assert.equal(await s.newAlerts(), 0);
+  });
+});

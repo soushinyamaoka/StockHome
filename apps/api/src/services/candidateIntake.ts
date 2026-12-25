@@ -193,7 +193,8 @@ async function getDeliveryBufferDays(householdId: string): Promise<number> {
 // - qty は detected_qty(セット数) × default_purchase_qty(個数) に換算
 // - inventory_effective_at = メール日付 + 配送バッファ日数
 // - 候補の確定済みへの更新も同じトランザクションで行い、二度押しや途中失敗による
-//   二重登録を防ぐ。他の処理が先に確定・無視していた場合は 409 を投げる
+//   二重登録を防ぐ。他の処理が先に確定・無視していた場合や、引数の候補を読み取った後に
+//   発送メール等で購入の元になる内容が変わっていた場合は 409 を投げる
 export async function createPurchaseLogFromCandidate(
   candidate: ImportOrderCandidate,
   matchedItemId: string,
@@ -260,10 +261,23 @@ export async function createPurchaseLogFromCandidate(
     await lockCandidateForUpdate(tx, candidate.id);
     const current = await tx.importOrderCandidate.findUnique({
       where: { id: candidate.id },
-      select: { candidateStatus: true },
     });
     if (!current || RESOLVED_CANDIDATE_STATUSES.includes(current.candidateStatus)) {
       throw Object.assign(new Error('この候補は既に確定済みか無視済みです'), { statusCode: 409 });
+    }
+    // 数量・単価・日付はロック取得前に candidate から計算しているため、その後に
+    // 内容が変わっていたら古い値で登録せずに中止する
+    if (
+      current.detectedQty !== candidate.detectedQty ||
+      current.detectedPrice !== candidate.detectedPrice ||
+      current.priceSource !== candidate.priceSource ||
+      current.fulfillmentStatus !== candidate.fulfillmentStatus ||
+      current.mailDate.getTime() !== candidate.mailDate.getTime()
+    ) {
+      throw Object.assign(
+        new Error('この候補は新しいメールで更新されました。一覧を更新して、もう一度確定してください'),
+        { statusCode: 409 }
+      );
     }
 
     if (counted) {
@@ -490,7 +504,8 @@ async function tryAutoConfirmCandidate(
         note
       );
     } catch (e) {
-      // 自動確定の直前に利用者が確定・無視した場合は、利用者の操作を優先する
+      // 直前に利用者が確定・無視した場合は、利用者の操作を優先する。別の取込で内容が
+      // 更新された場合は、更新した側の処理が新しい内容で自動確定を試みる
       if ((e as { statusCode?: number }).statusCode === 409) return;
       throw e;
     }

@@ -80,6 +80,8 @@ export default function CandidateListScreen() {
       Alert.alert('確定完了', `購入履歴に反映しました${priceText}`);
     },
     onError: (e: any) => {
+      // 他の処理で確定・更新済みのことがあるため、最新の内容を読み直す
+      invalidate();
       Alert.alert('エラー', e?.response?.data?.message ?? '確定に失敗しました');
     },
   });

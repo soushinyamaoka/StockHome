@@ -421,9 +421,11 @@ export async function runDailyBatch(
         }
 
         const groups = groupNewAlertsByHouseholdUser(newTargets, membersByHousehold);
-        // 送り先の端末があるのに誰にも受け付けられなかった品目は、印を付けず翌晩に再送する
+        // 品目ごとに全通知先の結果を集計する。1台でも受理されれば通知済みとし、
+        // 受理が無く失敗だけがある品目は印を付けず翌晩に再送する。
+        // 端末が無い通知先は、成功にも失敗にも数えない（他の人への送信失敗を隠さないため）
         const failedItemIds = new Set<string>();
-        const handledItemIds = new Set<string>();
+        const acceptedItemIds = new Set<string>();
 
         for (const { householdId, userId, targets: list } of groups) {
           const title = `そろそろ切れそう（${list.length}件）`;
@@ -441,8 +443,10 @@ export async function runDailyBatch(
             );
             result.pushTargeted += push.targeted;
             result.pushAccepted += push.accepted;
-            const outcome = push.targeted > 0 && push.accepted === 0 ? failedItemIds : handledItemIds;
-            for (const t of list) outcome.add(t.item.id);
+            if (push.targeted > 0) {
+              const outcome = push.accepted > 0 ? acceptedItemIds : failedItemIds;
+              for (const t of list) outcome.add(t.item.id);
+            }
             logger.info({
               event: LOG_EVENTS.PUSH_DISPATCHED,
               job: 'daily_batch',
@@ -471,7 +475,7 @@ export async function runDailyBatch(
             itemId: {
               in: newTargets
                 .map((t) => t.item.id)
-                .filter((id) => handledItemIds.has(id) || !failedItemIds.has(id)),
+                .filter((id) => acceptedItemIds.has(id) || !failedItemIds.has(id)),
             },
           },
           data: { pushNotifiedAt: now },

@@ -101,3 +101,41 @@ test('確定と無視が同時に来ても、購入の有無と候補の状態�
     await scope.cleanup();
   }
 });
+
+test('確定の計算後、ロック取得前に発送メールで候補が更新されたら、古い内容で確定せず409を返す（SH030-B02）', async () => {
+  const scope = await createScope();
+  try {
+    let confirming: ReturnType<typeof scope.confirm> | undefined;
+    // 候補行のロックを先に取り、確定処理がロック待ちに入ってから候補を更新する
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM import_order_candidates WHERE id = ${scope.candidateId} FOR UPDATE`;
+        confirming = scope.confirm();
+        confirming.then(undefined, () => {});
+        for (let i = 0; ; i++) {
+          const [{ waiting }] = await prisma.$queryRaw<{ waiting: number }[]>`
+            SELECT count(*)::int AS waiting FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+          if (waiting > 0) break;
+          assert.ok(i < 100, '確定処理がロック待ちにならない');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        await tx.importOrderCandidate.update({
+          where: { id: scope.candidateId },
+          data: { candidateStatus: 'shipped', mailPhase: 'shipped', fulfillmentStatus: 'shipped', detectedQty: 3 },
+        });
+      },
+      { timeout: 15000 }
+    );
+    assert.equal((await confirming!).statusCode, 409);
+    assert.equal(await prisma.purchaseLog.count({ where: { itemId: scope.itemId } }), 0);
+
+    // 更新後の内容であらためて確定すると、新しい数量で登録される
+    assert.equal((await scope.confirm()).statusCode, 200);
+    const purchase = await prisma.purchaseLog.findFirstOrThrow({ where: { itemId: scope.itemId } });
+    assert.equal(purchase.qty, 3);
+    assert.equal(purchase.fulfillmentStatus, 'shipped');
+  } finally {
+    await scope.cleanup();
+  }
+});
