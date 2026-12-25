@@ -23,11 +23,13 @@ import {
 import { createCorrection, createItem, fetchItem, fetchPurchases, updateItem } from '../../api/items';
 import { fetchUsers } from '../../api/misc';
 import { Button } from '../../components/Button';
+import { ErrorState } from '../../components/ErrorState';
 import { TextField } from '../../components/TextField';
 import { Section } from '../../components/Section';
 import { ChipSelector } from '../../components/ChipSelector';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../theme';
 import { itemSavedAlert, parseInitialQty } from '../../lib/itemFormFlow';
+import { canFillItemForm, itemFormView } from '../../lib/itemFormLoad';
 import {
   DAYS_UNITS,
   DAYS_UNIT_LABELS,
@@ -62,11 +64,15 @@ function ItemFormContent() {
   const isEdit = !!itemId;
   const queryClient = useQueryClient();
 
-  const { data: itemData } = useQuery({
+  const itemQuery = useQuery({
     queryKey: ['item', itemId],
     queryFn: () => fetchItem(itemId!),
     enabled: isEdit,
+    // 端末に残っている値では編集を始めず、開くたびに取得し直す（itemFormLoad.ts）
+    refetchOnMount: 'always',
   });
+  const itemData = itemQuery.data;
+  const canFill = canFillItemForm(itemQuery);
   const { data: usersData } = useQuery({ queryKey: ['users'], queryFn: fetchUsers });
   // 消費ペースの実績提案（編集時のみ。購入履歴から算出）
   const { data: purchasesData } = useQuery({
@@ -103,7 +109,7 @@ function ItemFormContent() {
   // 編集時: 既存値をフォームに反映
   useEffect(() => {
     const item = itemData?.item;
-    if (!item || loaded) return;
+    if (!item || loaded || !canFill) return;
     setItemName(item.itemName);
     setCategory(item.category ?? '');
     setUnit(item.unit ?? '');
@@ -128,7 +134,7 @@ function ItemFormContent() {
       }))
     );
     setLoaded(true);
-  }, [itemData, loaded]);
+  }, [itemData, loaded, canFill]);
 
   const mutation = useMutation({
     mutationFn: async (input: any) => {
@@ -213,6 +219,19 @@ function ItemFormContent() {
   const updateAlt = (index: number, field: keyof AltRow, value: string) => {
     setAlternatives((rows) => rows.map((r, i) => (i === index ? { ...r, [field]: value } : r)));
   };
+
+  const view = itemFormView(isEdit, loaded, itemQuery);
+  if (view !== 'form') {
+    return (
+      <View style={[styles.container, { padding: SPACING.lg }]}>
+        {view === 'error' ? (
+          <ErrorState onRetry={() => void itemQuery.refetch()} />
+        ) : (
+          <Text style={styles.loadingText}>読み込み中…</Text>
+        )}
+      </View>
+    );
+  }
 
   return (
     <KeyboardAvoidingView
@@ -416,6 +435,7 @@ function ItemFormContent() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.paper },
+  loadingText: { fontFamily: FONTS.body, fontSize: 14, color: COLORS.inkFaint, textAlign: 'center' },
   switchRow: {
     flexDirection: 'row',
     alignItems: 'center',

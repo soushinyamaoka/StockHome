@@ -66,7 +66,7 @@ test('item consumption pause and resume HTTP lifecycle', async () => {
       await tx.purchaseLog.create({
         data: { householdId: household.id, itemId: item.id, purchasedAt: new Date(), qty: 2, countedInInventory: false },
       });
-      await accumulatePurchaseIntoStock(tx, item.id, household.id, 2, user.id, 'purchase_accumulated_test');
+      await accumulatePurchaseIntoStock(tx, item.id, household.id, 2, user.id, 'purchase_accumulated_test', todayDateOnly());
       await refreshStockSnapshotForItem(item.id, tx);
     });
     const afterPurchase = await prisma.stockSnapshot.findUniqueOrThrow({ where: { itemId: item.id } });

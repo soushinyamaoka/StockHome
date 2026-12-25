@@ -106,7 +106,8 @@ async function createLinkedPurchase(
       scope.householdId,
       qty,
       null,
-      'purchase_accumulated_gmail'
+      'purchase_accumulated_gmail',
+      todayDateOnly()
     );
     return tx.purchaseLog.create({
       data: {
@@ -221,7 +222,11 @@ test('取り消した候補を同じ品目へ再確定すると新しい購入�
     const originalPurchase = await createLinkedPurchase(scope, candidate, 1, true);
     const unconfirmed = await unconfirmImportCandidate(candidate.id, scope.householdId);
     assert.ok(unconfirmed);
-    const { candidate: detected } = unconfirmed;
+    // 今日のメールとして確定し直す（古い日付のままだと、消費済みとして在庫に加わらない）
+    const detected = await prisma.importOrderCandidate.update({
+      where: { id: unconfirmed.candidate.id },
+      data: { mailDate: new Date() },
+    });
 
     const { purchase: newPurchase, candidate: reconfirmed } = await createPurchaseLogFromCandidate(
       detected,

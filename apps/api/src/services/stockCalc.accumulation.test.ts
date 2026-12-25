@@ -70,7 +70,7 @@ async function registerAccumulatedPurchase(
   const source = opts.source ?? 'manual';
   const reason = opts.reason ?? 'purchase_accumulated';
   return prisma.$transaction(async (tx) => {
-    await accumulatePurchaseIntoStock(tx, scope.itemId, scope.householdId, qty, scope.userId, reason);
+    await accumulatePurchaseIntoStock(tx, scope.itemId, scope.householdId, qty, scope.userId, reason, purchasedAt);
     return tx.purchaseLog.create({
       data: {
         householdId: scope.householdId,
@@ -171,7 +171,7 @@ test('夜間バッチ相当: 配送バッファ等で確定時に未countedだ�
       data: {
         householdId: scope.householdId, itemId: scope.itemId, purchasedAt: yesterday, qty: 7,
         source: 'gmail', sourceType: 'gmail_auto', fulfillmentStatus: 'shipped',
-        inventoryEffectiveAt: yesterday, countedInInventory: false,
+        inventoryEffectiveAt: todayDateOnly(), countedInInventory: false,
       },
     });
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 0);
@@ -228,7 +228,7 @@ test('B02-2: 積み上げ＋購入作成の一連処理が失敗すると、両�
 
     await assert.rejects(
       prisma.$transaction(async (tx) => {
-        await accumulatePurchaseIntoStock(tx, scope.itemId, scope.householdId, 5, null, 'purchase_accumulated_gmail');
+        await accumulatePurchaseIntoStock(tx, scope.itemId, scope.householdId, 5, null, 'purchase_accumulated_gmail', today);
         await tx.purchaseLog.create({
           data: {
             householdId: scope.householdId, itemId: scope.itemId, purchasedAt: today, qty: 5,
@@ -295,7 +295,7 @@ test('B02-4: 失敗後の再実行では二重加算されず正常完了する'
       data: {
         householdId: scope.householdId, itemId: scope.itemId, purchasedAt: yesterday, qty: 3,
         source: 'gmail', sourceType: 'gmail_auto', fulfillmentStatus: 'shipped',
-        inventoryEffectiveAt: yesterday, countedInInventory: false,
+        inventoryEffectiveAt: todayDateOnly(), countedInInventory: false,
       },
     });
 
@@ -333,7 +333,7 @@ test('B07: 夜間バッチの二重起動で同じpending購入を二重加算�
       data: {
         householdId: scope.householdId, itemId: scope.itemId, purchasedAt: yesterday, qty: 3,
         source: 'gmail', sourceType: 'gmail_auto', fulfillmentStatus: 'shipped',
-        inventoryEffectiveAt: yesterday, countedInInventory: false,
+        inventoryEffectiveAt: todayDateOnly(), countedInInventory: false,
       },
     });
 
@@ -367,7 +367,7 @@ test('B07-2: updateCountedInInventory自体を二重起動しても二重加算�
       data: {
         householdId: scope.householdId, itemId: scope.itemId, purchasedAt: yesterday, qty: 5,
         source: 'gmail', sourceType: 'gmail_auto', fulfillmentStatus: 'shipped',
-        inventoryEffectiveAt: yesterday, countedInInventory: false,
+        inventoryEffectiveAt: todayDateOnly(), countedInInventory: false,
       },
     });
 

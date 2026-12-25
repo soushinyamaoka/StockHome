@@ -135,6 +135,9 @@ model PurchaseLog {
   shippedAt            DateTime? @map("shipped_at") @db.Date
   inventoryEffectiveAt DateTime? @map("inventory_effective_at") @db.Date
   countedInInventory   Boolean   @default(false) @map("counted_in_inventory")
+  // 在庫に実際に足した量（過去日付の購入は消費済みの分を除くため qty より小さくなる）。
+  // null は未反映、または全量を足していた 2026-12 以前の購入
+  appliedStockQty      Float?    @map("applied_stock_qty")
   createdAt            DateTime  @default(now()) @map("created_at")
   updatedAt            DateTime  @updatedAt @map("updated_at")
 

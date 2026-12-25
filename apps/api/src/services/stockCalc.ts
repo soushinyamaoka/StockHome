@@ -14,6 +14,8 @@
 // 買い足し累積: counted 化する購入は「直前の推定残数＋今回の購入数」を manual_override_qty
 // として積み上げる（setManualOverrideQty）。購入のたびに残数を上書きするのではなく、
 // 既存の在庫に買い足した分を足していく（手動・Gmail取込確定・夜間バッチ経由の全ルート共通）。
+// 過去の日付の購入は、購入日から今日までに消費した分を除いて足す（purchaseIncrement）。
+// 実際に足した量は purchase_logs.applied_stock_qty に残し、訂正・取消で使う。
 // 数え直したい場合は既存の「在庫補正」機能（correctionInputSchema）で実数を設定する
 import type { Item, ItemRuntimeState, PurchaseLog, Prisma } from '@prisma/client';
 import { DEFAULTS } from '@stockhome/shared';
@@ -64,6 +66,41 @@ export async function getLatestCountedPurchase(
   });
 }
 
+// 消費を計算する最終日。休止中の品目は休止した日で止める
+function consumptionToday(item: Item, today: Date): Date {
+  if (item.consumptionPausedAt == null) return today;
+  return new Date(Math.min(today.getTime(), jstDateOnly(item.consumptionPausedAt).getTime()));
+}
+
+// 在庫計算の起点。補正と最新購入のうち「より新しい基準イベント」を採る。
+// 通常、counted 化した購入は登録時に setManualOverrideQty で「直前残数＋購入数」を
+// 補正値として積み上げるため override が常に最新となるが、念のためのフォールバックとして
+// 万一 override 側が更新されないまま古い状態で残った場合でも、より新しい購入があれば
+// そちらを優先する（例: 外部要因で override 更新が失敗した場合等）。
+// counted は、購入の積み上げではなく、利用者が数えた値などを起点にしているとき true
+function resolveStockOrigin(
+  item: ItemWithState,
+  latestPurchase: PurchaseLog | null
+): (StockEvent & { counted: boolean }) | null {
+  const state = item.runtimeState;
+  if (state?.manualOverrideQty != null && state.manualOverrideAt != null) {
+    // 補正の基準日（JSTのカレンダー日付、todayDateOnlyと同じ丸め方に揃える）。
+    // 以前はUTC日付で丸めていたため、JST 0時〜9時台に書き込まれた補正が
+    // todayDateOnly()（JST基準）とズレて即座に1日分減衰する不具合があった（修正済み）
+    const date = jstDateOnly(state.manualOverrideAt);
+    if (!latestPurchase || diffDays(latestPurchase.purchasedAt, date) <= 0) {
+      return {
+        date,
+        qty: state.manualOverrideQty,
+        counted: !isAccumulatedOverrideReason(state.manualOverrideReason),
+      };
+    }
+  }
+  return latestPurchase
+    ? { date: latestPurchase.purchasedAt, qty: latestPurchase.qty, counted: false }
+    : null;
+}
+
 // 1品目の在庫を計算する（純粋計算。DB 書き込みなし）
 export function calculateStock(
   item: ItemWithState,
@@ -73,9 +110,7 @@ export function calculateStock(
   const daysPerUnit = item.daysPerUnit > 0 ? item.daysPerUnit : 1;
   const threshold = item.lowStockThresholdQty;
   const paused = item.consumptionPausedAt != null;
-  const calculationToday = paused
-    ? new Date(Math.min(today.getTime(), jstDateOnly(item.consumptionPausedAt!).getTime()))
-    : today;
+  const calculationToday = consumptionToday(item, today);
 
   const result: StockCalcResult = {
     itemId: item.id,
@@ -91,49 +126,18 @@ export function calculateStock(
     alertNeeded: false,
   };
 
-  const state = item.runtimeState;
-  const hasOverride =
-    state != null && state.manualOverrideQty != null && state.manualOverrideAt != null;
+  const origin = resolveStockOrigin(item, latestPurchase);
+  // 購入履歴も（有効な）補正もなければ在庫不明
+  if (!origin) return result;
 
-  // 補正の基準日（JSTのカレンダー日付、todayDateOnyと同じ丸め方に揃える）。
-  // 以前はUTC日付で丸めていたため、JST 0時〜9時台に書き込まれた補正が
-  // todayDateOnly()（JST基準）とズレて即座に1日分減衰する不具合があった（修正済み）
-  const overrideDate = hasOverride && state ? jstDateOnly(state.manualOverrideAt!) : null;
-
-  // 補正と最新購入のうち「より新しい基準イベント」を起点にする。
-  // 通常、counted 化した購入は登録時に setManualOverrideQty で「直前残数＋購入数」を
-  // 補正値として積み上げるため override が常に最新となるが、念のためのフォールバックとして
-  // 万一 override 側が更新されないまま古い状態で残った場合でも、より新しい購入があれば
-  // そちらを優先する（例: 外部要因で override 更新が失敗した場合等）。
-  let useOverride = false;
-  if (hasOverride && overrideDate) {
-    useOverride = !latestPurchase || diffDays(latestPurchase.purchasedAt, overrideDate) <= 0;
-  }
-
-  if (!latestPurchase && !useOverride) {
-    // 購入履歴も（有効な）補正もなければ在庫不明
-    return result;
-  }
-
-  // --- 推定残数 ---
-  let estimatedRemainingQty: number;
-  if (useOverride && state && overrideDate) {
-    // 補正値起点: 補正日時からの消費を引く
-    const daysSinceOverride = Math.max(0, diffDays(calculationToday, overrideDate));
-    estimatedRemainingQty = state.manualOverrideQty! - daysSinceOverride / daysPerUnit;
-    if (latestPurchase) {
-      result.latestPurchaseDate = latestPurchase.purchasedAt;
-      result.latestPurchaseQty = latestPurchase.qty;
-    }
-  } else if (latestPurchase) {
-    // 通常計算: 最新購入日からの消費を引く
+  if (latestPurchase) {
     result.latestPurchaseDate = latestPurchase.purchasedAt;
     result.latestPurchaseQty = latestPurchase.qty;
-    const daysSincePurchase = Math.max(0, diffDays(calculationToday, latestPurchase.purchasedAt));
-    estimatedRemainingQty = latestPurchase.qty - daysSincePurchase / daysPerUnit;
-  } else {
-    return result;
   }
+
+  // --- 推定残数（起点からの消費を引く） ---
+  const daysSinceOrigin = Math.max(0, diffDays(calculationToday, origin.date));
+  let estimatedRemainingQty = origin.qty - daysSinceOrigin / daysPerUnit;
 
   estimatedRemainingQty = Math.max(0, estimatedRemainingQty);
   estimatedRemainingQty = Math.round(estimatedRemainingQty * 100) / 100;
@@ -319,6 +323,98 @@ export async function setManualOverrideQty(
   });
 }
 
+interface StockEvent {
+  date: Date;
+  qty: number;
+}
+
+// 起点（無ければ最初の購入）から end まで消費を順にたどり、end 時点の残数を返す。
+// 途中で0になったら、次の購入まで消費は進まない
+function simulateRemaining(
+  start: StockEvent | null,
+  purchases: StockEvent[],
+  daysPerUnit: number,
+  end: Date
+): number {
+  // 起点より前・end より後の購入は、それぞれ起点・end の時点で加わったものとして扱う
+  const clampedStart = start ? Math.min(start.date.getTime(), end.getTime()) : null;
+  const events = purchases
+    .map((p) => ({
+      time: Math.min(Math.max(p.date.getTime(), clampedStart ?? -Infinity), end.getTime()),
+      qty: p.qty,
+    }))
+    .sort((a, b) => a.time - b.time);
+  let level = start?.qty ?? 0;
+  let time = clampedStart ?? events[0]?.time ?? end.getTime();
+  const consumeUntil = (next: number) => {
+    level = Math.max(0, level - (next - time) / MS_PER_DAY / daysPerUnit);
+    time = next;
+  };
+  for (const event of events) {
+    consumeUntil(event.time);
+    level += event.qty;
+  }
+  consumeUntil(end.getTime());
+  return level;
+}
+
+// 購入を1件加えることで、現時点の残数がいくつ増えるかを返す（0以上 qty 以下）。
+// 在庫が切れていた期間があると、購入日から今日までの消費分だけ qty より小さくなる
+async function purchaseIncrement(
+  tx: Prisma.TransactionClient,
+  itemId: string,
+  purchase: StockEvent
+): Promise<number> {
+  const item = await tx.item.findUnique({ where: { id: itemId }, include: { runtimeState: true } });
+  if (!item) return purchase.qty;
+  const latestPurchase = await getLatestCountedPurchase(tx, itemId);
+  const origin = resolveStockOrigin(item, latestPurchase);
+
+  let start: StockEvent | null = origin;
+  let known: StockEvent[] = [];
+  if (origin && purchase.date < origin.date && !origin.counted) {
+    // 起点が前回の購入登録で作られた値の場合、それより前の経過は起点からは分からない。
+    // 最後に数えた時点（無ければ最初の購入）から、登録済みの購入をたどり直して増分を出す
+    const count = await tx.stockCorrectionLog.findFirst({
+      where: { itemId },
+      orderBy: { correctedAt: 'desc' },
+    });
+    start = count ? { date: jstDateOnly(count.correctedAt), qty: count.correctedQty } : null;
+    known = (
+      await tx.purchaseLog.findMany({
+        where: {
+          itemId,
+          countedInInventory: true,
+          // 数える前に登録済みの購入は、数えた値に含まれている
+          ...(count ? { createdAt: { gt: count.correctedAt } } : {}),
+        },
+        select: { purchasedAt: true, inventoryEffectiveAt: true, qty: true },
+      })
+    ).map((p) => ({ date: p.inventoryEffectiveAt ?? p.purchasedAt, qty: p.qty }));
+  }
+
+  const end = consumptionToday(item, todayDateOnly());
+  const daysPerUnit = item.daysPerUnit > 0 ? item.daysPerUnit : 1;
+  const increment =
+    simulateRemaining(start, [...known, purchase], daysPerUnit, end) -
+    simulateRemaining(start, known, daysPerUnit, end);
+  return Math.round(increment * 100) / 100;
+}
+
+// 購入を取り消すときに在庫から引く量。列が無かった頃の購入は全量を足していたため qty とみなす
+export function appliedStockQtyOf(purchase: { qty: number; appliedStockQty: number | null }): number {
+  return purchase.appliedStockQty ?? purchase.qty;
+}
+
+// 購入数量を newQty に訂正したあとの「在庫に足した量」。登録時に消費済みとした分は変えない
+export function appliedStockQtyAfterEdit(
+  purchase: { qty: number; appliedStockQty: number | null },
+  newQty: number
+): number {
+  const consumed = purchase.qty - appliedStockQtyOf(purchase);
+  return Math.max(0, Math.round((newQty - consumed) * 100) / 100);
+}
+
 // 買い足し累積で設定した補正値かどうか（購入取消時の差し戻し判定に使う）
 export function isAccumulatedOverrideReason(reason: string | null | undefined): boolean {
   return !!reason && reason.startsWith('purchase_accumulated');
@@ -367,18 +463,23 @@ export async function lockItemForAccumulation(tx: Prisma.TransactionClient, item
 
 // 買い足し累積の一連処理（ロック→現時点の推定残数取得→積み上げ書き込み）をまとめた関数。
 // 呼び出し元は、購入行の作成と同一トランザクション（tx）内でこれを呼ぶことで、
-// 「購入は作成されたが積み上げは書き込まれない」という不整合（VPS管理レビューB01）を防ぐ
+// 「購入は作成されたが積み上げは書き込まれない」という不整合（VPS管理レビューB01）を防ぐ。
+// effectiveDate は購入が在庫に加わった日。戻り値（実際に足した量）は、呼び出し元が
+// 購入行の appliedStockQty に保存すること
 export async function accumulatePurchaseIntoStock(
   tx: Prisma.TransactionClient,
   itemId: string,
   householdId: string,
   purchaseQty: number,
   byUserId: string | null,
-  reason: string
-): Promise<void> {
+  reason: string,
+  effectiveDate: Date
+): Promise<number> {
   await lockItemForAccumulation(tx, itemId);
   const baseQty = await getCurrentEstimatedRemainingQty(tx, itemId);
-  await setManualOverrideQty(tx, itemId, householdId, baseQty + purchaseQty, byUserId, reason);
+  const appliedQty = await purchaseIncrement(tx, itemId, { date: effectiveDate, qty: purchaseQty });
+  await setManualOverrideQty(tx, itemId, householdId, baseQty + appliedQty, byUserId, reason);
+  return appliedQty;
 }
 
 interface PendingPurchase {
@@ -409,29 +510,29 @@ export async function processPendingPurchasesForItem(
   const candidateIds = purchases.map((p) => p.id);
   const stillPending = await tx.purchaseLog.findMany({
     where: { id: { in: candidateIds }, itemId, countedInInventory: false },
-    select: { id: true, qty: true, householdId: true },
+    select: { id: true, qty: true, householdId: true, purchasedAt: true, inventoryEffectiveAt: true },
     orderBy: [{ purchasedAt: 'asc' }, { createdAt: 'asc' }],
   });
   // 呼び出し元一覧の全件が既に他実行で処理済みだった場合、何もしない
   // （二重起動時の後続実行はここで早期終了する。B07対応）
   if (stillPending.length === 0) return 0;
 
-  let running = await getCurrentEstimatedRemainingQty(tx, itemId);
+  // 積み上げは counted 化より先に行う（後にすると、今回の購入自身を計算の起点に拾ってしまう）
   for (const purchase of stillPending) {
+    const appliedStockQty = await accumulatePurchaseIntoStock(
+      tx,
+      itemId,
+      purchase.householdId,
+      purchase.qty,
+      null,
+      'purchase_accumulated_batch',
+      purchase.inventoryEffectiveAt ?? purchase.purchasedAt
+    );
     await tx.purchaseLog.update({
       where: { id: purchase.id },
-      data: { countedInInventory: true },
+      data: { countedInInventory: true, appliedStockQty },
     });
-    running += purchase.qty;
   }
-  await setManualOverrideQty(
-    tx,
-    itemId,
-    stillPending[0].householdId,
-    running,
-    null,
-    'purchase_accumulated_batch'
-  );
   return stillPending.length;
 }
 
