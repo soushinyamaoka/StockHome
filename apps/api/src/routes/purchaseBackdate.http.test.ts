@@ -8,7 +8,7 @@ import authPlugin from '../plugins/auth';
 import purchaseRoutes from './purchases';
 import { prisma } from '../lib/prisma';
 import { createPurchaseLogFromCandidate, unconfirmImportCandidate } from '../services/candidateIntake';
-import { todayDateOnly, updateCountedInInventory } from '../services/stockCalc';
+import { refreshStockSnapshotForItem, todayDateOnly, updateCountedInInventory } from '../services/stockCalc';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const dayAgo = (n: number) => new Date(todayDateOnly().getTime() - n * MS_PER_DAY);
@@ -58,6 +58,24 @@ async function createScope() {
           correctedQty: qty, correctionReason: 'counted_actual_stock',
         },
       });
+    },
+    // 新方式の導入前に登録された購入（stock_counted_at・基準なし）を作る。残数は旧方式で積み上げた値
+    legacyBuy: async (daysAgo: number, qty: number): Promise<string> => {
+      const purchase = await prisma.purchaseLog.create({
+        data: {
+          householdId: household.id, itemId: item.id, purchasedAt: dayAgo(daysAgo), qty,
+          inventoryEffectiveAt: dayAgo(daysAgo), countedInInventory: true,
+        },
+      });
+      await prisma.itemRuntimeState.update({
+        where: { itemId: item.id },
+        data: {
+          manualOverrideQty: qty,
+          manualOverrideAt: new Date(Date.now() - daysAgo * MS_PER_DAY - 1000),
+          manualOverrideReason: 'purchase_accumulated',
+        },
+      });
+      return purchase.id;
     },
     buy: async (daysAgo: number, qty: number): Promise<string> => {
       const res = await app.inject({
@@ -308,17 +326,25 @@ scenario('総当たり: 操作の順番によらず、残った購入から計�
     seed = (seed * 1103515245 + 12345) % 2147483648;
     return Math.floor((seed / 2147483648) * n);
   };
-  for (let round = 0; round < 25; round++) {
+  for (let round = 0; round < 45; round++) {
     const t = await createScope();
     try {
-      const start = round % 2 ? { day: 5 + rand(30), qty: rand(4) } : null;
+      // 在庫なしから / 数えた値から / 新方式の導入前の購入から、の3通りで始める
+      const start = round % 3 === 1 ? { day: 5 + rand(30), qty: rand(4) } : null;
       if (start) await t.countedAt(start.day, start.qty);
       const list: { id: string; day: number; qty: number }[] = [];
       const trace: string[] = [JSON.stringify(start)];
+      let maxDay = 45;
+      if (round % 3 === 2) {
+        const p = { day: 5 + rand(30), qty: 1 + rand(4) };
+        list.push({ id: await t.legacyBuy(p.day, p.qty), ...p });
+        trace.push(`導入前 ${p.day}日前 ${p.qty}個`);
+        maxDay = p.day + 1; // 導入前の購入より前の日付は、基準の日に加わったものとして扱う仕様
+      }
       for (let step = 0; step < 8; step++) {
         const action = list.length === 0 ? 0 : rand(4);
         if (action <= 1) {
-          const p = { day: rand(45), qty: 1 + rand(3) };
+          const p = { day: rand(maxDay), qty: 1 + rand(3) };
           list.push({ id: await t.buy(p.day, p.qty), ...p });
           trace.push(`登録 ${p.day}日前 ${p.qty}個`);
         } else {
@@ -340,4 +366,58 @@ scenario('総当たり: 操作の順番によらず、残った購入から計�
       await t.cleanup();
     }
   }
+});
+
+// --- 新方式の導入前に登録された購入との混在（SH031-B02） ---
+
+scenario('導入前の購入（消費済み）を取り消しても、導入後の購入だけの残数になる（SH031-B02）', async (s) => {
+  const legacy = await s.legacyBuy(20, 1); // 10日前に使い切っている
+  const recent = await s.buy(5, 1);
+  await s.buy(0, 2);
+  assert.equal(await s.remaining(), 2.5);
+  await s.remove(legacy);
+  assert.equal(await s.remaining(), 2.5);
+  await s.remove(recent);
+  assert.equal(await s.remaining(), 2); // 今日の2個だけ
+});
+
+scenario('導入前の購入（残っている）を取り消すと残っていた分だけ減り、導入後の購入も正しく取り消せる（SH031-B02）', async (s) => {
+  const legacy = await s.legacyBuy(8, 2);
+  const recent = await s.buy(5, 1);
+  await s.buy(0, 2);
+  assert.equal(await s.remaining(), 4.2);
+  await s.remove(legacy); // 5日前の1個から5日分を消費 + 今日の2個
+  assert.equal(await s.remaining(), 2.5);
+  await s.remove(recent);
+  assert.equal(await s.remaining(), 2);
+});
+
+scenario('導入前の購入の数量を訂正したあとも、導入後の購入を計算し直せる（SH031-B02）', async (s) => {
+  const legacy = await s.legacyBuy(20, 1);
+  const recent = await s.buy(5, 1);
+  await s.edit(legacy, 3); // 20日前の3個 → 今日1個 + 5日前の1個
+  assert.equal(await s.remaining(), 2);
+  await s.remove(recent);
+  assert.equal(await s.remaining(), 1);
+  await s.edit(legacy, 1);
+  assert.equal(await s.remaining(), 0);
+});
+
+scenario('数えなおす前の購入を取り消しても、数えた値もその後の購入も変わらない（SH031-B02）', async (s) => {
+  const before = await s.buy(10, 1);
+  await s.countedAt(0, 4);
+  const after = await s.buy(0, 2);
+  await s.remove(before);
+  assert.equal(await s.remaining(), 6);
+  await s.remove(after);
+  assert.equal(await s.remaining(), 4);
+});
+
+scenario('切れている品目の購入を訂正したあとに消費ペースを直しても、実在しない在庫が出ない（SH031-B02）', async (s) => {
+  const legacy = await s.legacyBuy(60, 4);
+  await s.edit(legacy, 5);
+  assert.equal(await s.remaining(), 0);
+  await prisma.item.update({ where: { id: s.itemId }, data: { daysPerUnit: 30 } });
+  await refreshStockSnapshotForItem(s.itemId);
+  assert.equal(await s.remaining(), 3); // 5個 - 60日/30日
 });

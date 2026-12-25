@@ -9,9 +9,8 @@ import assert from 'node:assert/strict';
 import { prisma } from '../lib/prisma';
 import {
   accumulatePurchaseIntoStock,
-  adjustAccumulatedPurchaseQty,
+  changeCountedPurchaseQty,
   processPendingPurchasesForItem,
-  reverseAccumulatedPurchase,
   getCurrentEstimatedRemainingQty,
   updateCountedInInventory,
   todayDateOnly,
@@ -112,8 +111,8 @@ test('購入取消: 積み上げ由来の補正値から取消分だけが差し
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 5);
 
     await prisma.$transaction(async (tx) => {
+      await changeCountedPurchaseQty(tx, p2, 0);
       await tx.purchaseLog.delete({ where: { id: p2.id } });
-      await reverseAccumulatedPurchase(tx, scope.itemId, 3);
     });
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 2, '取消分だけ正しく差し引かれていない');
   } finally {
@@ -392,14 +391,14 @@ test('B02-5: 購入取消は、累積に実際に含まれた購入だけを一�
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 4);
 
     await prisma.$transaction(async (tx) => {
+      await changeCountedPurchaseQty(tx, p, 0);
       await tx.purchaseLog.delete({ where: { id: p.id } });
-      await reverseAccumulatedPurchase(tx, scope.itemId, 4);
     });
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 0);
 
     // 同じ購入を二重に差し戻そうとしても、0未満にはならない（フロアされる）
     await prisma.$transaction(async (tx) => {
-      await reverseAccumulatedPurchase(tx, scope.itemId, 4);
+      await changeCountedPurchaseQty(tx, p, 0);
     });
     assert.equal(await getCurrentEstimatedRemainingQty(prisma, scope.itemId), 0, '差し戻しがマイナスへ振れてはいけない');
   } finally {
@@ -423,7 +422,7 @@ test('B02-5b: 積み上げ由来でない補正値（手動の在庫補正）は
     });
 
     await prisma.$transaction(async (tx) => {
-      await reverseAccumulatedPurchase(tx, scope.itemId, 4);
+      await changeCountedPurchaseQty(tx, { id: 'other', itemId: scope.itemId, qty: 4 }, 0);
     });
 
     const state = await prisma.itemRuntimeState.findUnique({ where: { itemId: scope.itemId } });
@@ -488,10 +487,10 @@ test('B08-2: 翌JST日になれば正しく1日分減衰する（固定日時、
 test('購入数量訂正: 正の差分で積み上げ補正値を増やし、補正日時を変更しない', async () => {
   const scope = await createTestScope(10);
   try {
-    await registerAccumulatedPurchase(scope, 2, todayDateOnly());
+    const p = await registerAccumulatedPurchase(scope, 2, todayDateOnly());
     const before = await prisma.itemRuntimeState.findUniqueOrThrow({ where: { itemId: scope.itemId } });
 
-    await prisma.$transaction((tx) => adjustAccumulatedPurchaseQty(tx, scope.itemId, 3));
+    await prisma.$transaction((tx) => changeCountedPurchaseQty(tx, p, 5));
 
     const after = await prisma.itemRuntimeState.findUniqueOrThrow({ where: { itemId: scope.itemId } });
     assert.equal(after.manualOverrideQty, 5);
@@ -504,13 +503,13 @@ test('購入数量訂正: 正の差分で積み上げ補正値を増やし、補
 test('購入数量訂正: 負の差分で積み上げ補正値を減らし、0未満にはしない', async () => {
   const scope = await createTestScope(10);
   try {
-    await registerAccumulatedPurchase(scope, 5, todayDateOnly());
+    const p = await registerAccumulatedPurchase(scope, 5, todayDateOnly());
 
-    await prisma.$transaction((tx) => adjustAccumulatedPurchaseQty(tx, scope.itemId, -2));
+    await prisma.$transaction((tx) => changeCountedPurchaseQty(tx, p, 3));
     let state = await prisma.itemRuntimeState.findUniqueOrThrow({ where: { itemId: scope.itemId } });
     assert.equal(state.manualOverrideQty, 3);
 
-    await prisma.$transaction((tx) => adjustAccumulatedPurchaseQty(tx, scope.itemId, -10));
+    await prisma.$transaction((tx) => changeCountedPurchaseQty(tx, p, 0));
     state = await prisma.itemRuntimeState.findUniqueOrThrow({ where: { itemId: scope.itemId } });
     assert.equal(state.manualOverrideQty, 0);
   } finally {
@@ -531,7 +530,7 @@ test('購入数量訂正: 積み上げ由来でない手動補正値は変更し
       },
     });
 
-    await prisma.$transaction((tx) => adjustAccumulatedPurchaseQty(tx, scope.itemId, 4));
+    await prisma.$transaction((tx) => changeCountedPurchaseQty(tx, { id: 'other', itemId: scope.itemId, qty: 1 }, 5));
 
     const state = await prisma.itemRuntimeState.findUniqueOrThrow({ where: { itemId: scope.itemId } });
     assert.equal(state.manualOverrideQty, 10);

@@ -331,7 +331,8 @@ interface StockEvent {
 }
 
 // 起点（無ければ最初の購入）から end まで消費を順にたどり、end 時点の残数を返す。
-// 途中で0になったら、次の購入まで消費は進まない
+// 途中で0になったら、次の購入まで消費は進まない。最後の購入より後に切れている場合は、
+// 足りない分を負の値で返す（表示・判定に使う側で0に丸める）
 function simulateRemaining(
   start: StockEvent | null,
   purchases: StockEvent[],
@@ -349,12 +350,12 @@ function simulateRemaining(
   let level = start?.qty ?? 0;
   let time = clampedStart ?? events[0]?.time ?? end.getTime();
   const consumeUntil = (next: number) => {
-    level = Math.max(0, level - (next - time) / MS_PER_DAY / daysPerUnit);
+    level -= (next - time) / MS_PER_DAY / daysPerUnit;
     time = next;
   };
   for (const event of events) {
     consumeUntil(event.time);
-    level += event.qty;
+    level = Math.max(0, level) + event.qty;
   }
   consumeUntil(end.getTime());
   return level;
@@ -378,7 +379,8 @@ const REPLAY_TOLERANCE = 0.05;
 // 次の場合は保存済みの基準が使えないため、現在の補正値を新しい基準にする
 // （それまでの購入は基準の残数に含まれているものとして扱う）:
 //   - 利用者が数えなおした
-//   - 消費ペースの変更・休止と再開・この仕組みの導入前の登録などで、計算が現在の残数と合わない
+//   - 基準がまだ無く、この仕組みの導入前に登録された購入がある
+//   - 消費ペースの変更・休止と再開などで、計算が現在の残数と合わない
 async function loadStockReplay(
   tx: Prisma.TransactionClient,
   itemId: string
@@ -410,8 +412,18 @@ async function loadStockReplay(
   };
   if (!origin) return replay;
 
+  const needsFirstAnchor =
+    !stored &&
+    replay.purchases.length === 0 &&
+    (await tx.purchaseLog.count({
+      where: { itemId, countedInInventory: true, stockCountedAt: null },
+    })) > 0;
   const current = calculateStock(item, latestPurchase).estimatedRemainingQty ?? 0;
-  if (origin.counted || Math.abs(replayRemaining(replay, replay.purchases) - current) > REPLAY_TOLERANCE) {
+  if (
+    origin.counted ||
+    needsFirstAnchor ||
+    Math.abs(Math.max(0, replayRemaining(replay, replay.purchases)) - current) > REPLAY_TOLERANCE
+  ) {
     // 起点が補正値ならその日時を境にする。購入が起点（補正値の無い古い品目）なら購入日を境にする
     const at = origin.fromOverride ? state!.manualOverrideAt! : origin.date;
     replay.anchor = { qty: origin.qty, at };
@@ -442,20 +454,31 @@ export async function changeCountedPurchaseQty(
   if (state?.manualOverrideQty == null || !isAccumulatedOverrideReason(state.manualOverrideReason)) return;
 
   const replay = await loadStockReplay(tx, purchase.itemId);
-  if (!replay?.origin || !replay.purchases.some((p) => p.id === purchase.id)) {
-    // 基準の残数に含まれている購入は、たどり直せないため数量の差だけを増減する
-    await adjustAccumulatedPurchaseQty(tx, purchase.itemId, newQty - purchase.qty);
-    return;
+  if (!replay?.origin) return;
+  const replayed = replay.purchases.find((p) => p.id === purchase.id);
+  if (replayed) {
+    replayed.qty = newQty;
+  } else if (replay.anchor) {
+    // 基準の残数に含まれている購入は、基準の時点の残数を数量の差だけ直す。今日の残数を
+    // 直接増減すると、使い切った分まで引いたり、基準より後の購入をたどり直せなくなったりする。
+    // 利用者が数えた値が基準なら、それより前の購入を直しても残数は変わらない
+    const countedByUser = await tx.stockCorrectionLog.count({
+      where: { itemId: purchase.itemId, correctedAt: replay.anchor.at },
+    });
+    if (countedByUser > 0) return;
+    replay.anchor.qty = Math.max(0, replay.anchor.qty + newQty - purchase.qty);
   }
-  const remaining = replayRemaining(
-    replay,
-    replay.purchases.map((p) => (p.id === purchase.id ? { ...p, qty: newQty } : p))
-  );
-  // 補正値は起算日時点の量で持つため、起算日から今日までの消費分を足し戻す
+  const remaining = replayRemaining(replay, replay.purchases);
+  // 補正値は起算日時点の量で持つため、起算日から今日までの消費分を足し戻す。
+  // 不足分（負の残数）も残すのは、後で消費ペースを直したときに実在しない在庫を出さないため
   const elapsedDays = Math.max(0, diffDays(replay.end, replay.origin.date));
   await tx.itemRuntimeState.update({
     where: { itemId: purchase.itemId },
-    data: { manualOverrideQty: roundQty(remaining + elapsedDays / replay.daysPerUnit) },
+    data: {
+      manualOverrideQty: Math.max(0, roundQty(remaining + elapsedDays / replay.daysPerUnit)),
+      stockAnchorQty: replay.anchor?.qty ?? null,
+      stockAnchorAt: replay.anchor?.at ?? null,
+    },
   });
 }
 
@@ -466,38 +489,6 @@ function roundQty(qty: number): number {
 // 買い足し累積で設定した補正値かどうか（購入取消時の差し戻し判定に使う）
 export function isAccumulatedOverrideReason(reason: string | null | undefined): boolean {
   return !!reason && reason.startsWith('purchase_accumulated');
-}
-
-// 積み上げ由来の補正値を deltaQty だけ増減する（購入数量の訂正用）。
-// 積み上げ由来（manual_override_reason が purchase_accumulated 系）の場合だけ調整し、
-// 手動の在庫補正で設定された値には触れない。manual_override_at は更新しない
-// （訂正であって新しい買い足しではないため、消費の起算日を動かさない）。
-// 行ロックは取らないため、直列化が必要な呼び出し元は先に lockItemForAccumulation を呼ぶこと
-export async function adjustAccumulatedPurchaseQty(
-  tx: Prisma.TransactionClient,
-  itemId: string,
-  deltaQty: number
-): Promise<void> {
-  const state = await tx.itemRuntimeState.findUnique({ where: { itemId } });
-  if (state?.manualOverrideQty != null && isAccumulatedOverrideReason(state.manualOverrideReason)) {
-    await tx.itemRuntimeState.update({
-      where: { itemId },
-      data: { manualOverrideQty: Math.max(0, state.manualOverrideQty + deltaQty) },
-    });
-  }
-}
-
-// 積み上げ由来の補正値から、指定品目の購入取消分を差し引く（購入取消の差し戻し用）。
-// 完全に正確な巻き戻しではない（その後の別の積み上げ・補正で上書きされていればズレうる）が、
-// 直近の誤登録取り消しという想定用途では妥当な範囲。品目行をロックしてから読み書きするため、
-// 同時実行中の購入登録・夜間バッチと競合しない（VPS管理レビューB01対応）
-export async function reverseAccumulatedPurchase(
-  tx: Prisma.TransactionClient,
-  itemId: string,
-  qty: number
-): Promise<void> {
-  await lockItemForAccumulation(tx, itemId);
-  await adjustAccumulatedPurchaseQty(tx, itemId, -qty);
 }
 
 // 品目単位の直列化ロック（VPS管理レビューB01対応）。
