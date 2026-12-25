@@ -12,11 +12,11 @@ app: stockhome
 
 source_branch: main
 
-source_commit: f338c1d338f499bb404a2d99b89532738f6b454f
+source_commit: 160f3a9db8345ad963d3842508ddd8cca9f6992b
 
 production_baseline_commit: 852f5ef60f6c81d80a501eb384e57a565621bd54
 
-release_commits: 852f5ef60f6c81d80a501eb384e57a565621bd54..f338c1d338f499bb404a2d99b89532738f6b454f
+release_commits: 852f5ef60f6c81d80a501eb384e57a565621bd54..160f3a9db8345ad963d3842508ddd8cca9f6992b
 
 impact_level: L3
 
@@ -32,11 +32,12 @@ deployment_status: not_started
 
 ## 変更概要
 
-過去の日付の購入を登録したときの在庫計算を直す（`f338c1d`）。
+過去の日付の購入を登録したときの在庫計算を直す（`f338c1d`、差し戻し対応 `160f3a9`）。
 
 1. **加算する量**: 在庫が切れていた期間のある品目や、初めて購入を登録する品目では、購入が在庫に加わった日から今日までに消費したはずの分を除いて足す。
    在庫が切れていなければ、従来どおり全量を足す。手動登録・取込候補の確定・夜間バッチの反映で共通
-2. **加算した量の記録**: 実際に足した量を `purchase_logs.applied_stock_qty` に残し、数量の訂正・購入の取り消し・候補確定の取り消しで、その量をもとに在庫を戻す
+2. **たどり直しによる計算**: 品目ごとに「残数が確かな最後の時点」（基準: `item_runtime_states.stock_anchor_qty`・`stock_anchor_at`）と、購入ごとに在庫へ加えた日時（`purchase_logs.stock_counted_at`）を残す。
+   登録・数量の訂正・購入の取り消し・候補確定の取り消しのたびに、基準から購入を日付順にたどり直して残数を求める。先の購入を取り消したとき、後の購入が消費を引き受け直す分も反映される
 3. 在庫計算の起点を選ぶ処理を関数に切り出した（計算結果は変えない）
 
 同じcommitに mobile の修正（品目編集画面を最新の値で開く）を含むが、APIのartifactには影響しない。client配信は別承認。
@@ -58,32 +59,33 @@ impact_level の判断: **L3**。永続データ（在庫の補正値）の計�
 
 例は「1単位を10日で消費する品目」。
 
-| 項目 | 現在（`852f5ef`） | 変更後（`f338c1d`） |
+| 項目 | 現在（`852f5ef`） | 変更後（`160f3a9`） |
 |---|---|---|
 | 在庫0の品目に、5日前の購入1個を登録 | 残数 1 | 残数 0.5 |
 | 在庫0の品目に、20日前の購入1個を登録 | 残数 1 | 残数 0 |
 | 在庫が切れていない品目に、過去の購入を登録 | 全量を加算 | 同じ |
 | 今日の日付の購入 | 全量を加算 | 同じ |
 | 最後に数えた日（在庫補正）より前の購入を後から登録 | 全量を加算 | 同じ |
-| 購入の取り消し | 購入数量の全量を引く | 実際に足した量を引く |
-| 購入数量の訂正 | 差分をそのまま増減 | 登録時に消費済みとした分を除いて増減 |
+| 10日前と5日前の購入を1個ずつ登録し、10日前を取り消す | 残数 2 → 1 | 残数 1 → 0.5 |
+| 購入の取り消し・数量の訂正 | 数量の差をそのまま増減 | 基準からたどり直した残数にする |
+| 反映前に登録済みの購入、数えなおし等より前の購入の取り消し・訂正 | 数量の差をそのまま増減（数えなおした値には触れない） | 同じ |
 
 ## 影響対象
 
 - service/container: `stockhome-api-prod`（image再build・再作成）。`stockhome-postgres-prod` は migration のみ
 - URL/port/bind/domain/TLS/health/認証不要endpoint: 変更なし
 - cron/timer/worker: 夜間バッチの時刻・手順・ログeventは変更なし。反映予定日を過ぎてから反映される購入の加算量だけが変わる
-- dependency: なし（`852f5ef..f338c1d` で `package.json`・`package-lock.json`・Dockerfile・compose に差分なし）
-- data/DB/volume: `purchase_logs` に nullable の列を1つ追加
-- API応答: 項目の追加・削除なし（`applied_stock_qty` は返さない）
+- dependency: なし（`852f5ef..160f3a9` で `package.json`・`package-lock.json`・Dockerfile・compose に差分なし）
+- data/DB/volume: `purchase_logs` に1列、`item_runtime_states` に2列（いずれも nullable）を追加
+- API応答: 項目の追加・削除なし（追加した列は返さない）
 - log/monitoring: 変更なし
 - GAS（bridge）: 変更なし
 
 ## production変更
 
 - 必要性: あり
-- 想定作業: 通常のAPI deploy（`npm run deploy -- -Commit f338c1d338f499bb404a2d99b89532738f6b454f`）。起動時の `prisma migrate deploy` で migration が適用される
-- 適用されるmigration: `20261225180000_add_purchase_applied_stock_qty`（1件）
+- 想定作業: 通常のAPI deploy（`npm run deploy -- -Commit 160f3a9db8345ad963d3842508ddd8cca9f6992b`）。起動時の `prisma migrate deploy` で migration が適用される
+- 適用されるmigration: `20261225190000_add_stock_replay_anchor`（1件）。1回目の提出にあった `20261225180000_add_purchase_applied_stock_qty` は、本番未適用のため削除して置き換えた
 - downtime: 既存と同じ（brief-restart）
 - maintenance window: 不要。夜間バッチ（19:55 JST）とGASの配信（20時台）の時間帯は避けたい
 
@@ -103,10 +105,10 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 ## Data・migration・backup
 
-- schema/format変更: `ALTER TABLE "purchase_logs" ADD COLUMN "applied_stock_qty" DOUBLE PRECISION`（nullable、既定値なし）
-- 既存データの書き換え: なし。既存の購入は null のままで、取り消し・訂正時は「全量を足した」とみなす（従来の動作と同じ）
+- schema/format変更: `purchase_logs.stock_counted_at`（TIMESTAMP(3)）、`item_runtime_states.stock_anchor_at`（TIMESTAMP(3)）・`stock_anchor_qty`（DOUBLE PRECISION）の追加。いずれも nullable、既定値なし
+- 既存データの書き換え: なし。既存の行は null のまま。反映後に初めて購入を登録するとき、その時点の補正値を基準として保存し、それまでの購入は基準に含まれるものとして扱う
 - 過去に多めに加算された在庫の補正: 行わない（利用者が「在庫のなおし」で直せる）
-- transaction・同時実行: 加算量の計算・補正値の更新・購入行の作成は、従来と同じく品目行ロックを取った1つの transaction で行う。ロック順は変更なし
+- transaction・同時実行: たどり直し・補正値と基準の更新・購入行の作成（または更新・削除）は、従来と同じく品目行ロックを取った1つの transaction で行う。ロック順は変更なし
 - 途中失敗: migration が失敗した場合はAPIが起動しないため、deploy手順の失敗として扱う
 - backup: deploy前の既存のDB backup手順に従う
 - backward compatibility: 旧コードは新しい列を参照しない
@@ -117,20 +119,21 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 - deploy手順の変更: なし
 - rollback方法: `npm run deploy -- -RollbackTo 852f5ef60f6c81d80a501eb384e57a565621bd54`（image rollback）
 - image rollbackとdata rollbackの区別: image rollback のみで旧動作へ戻る。追加した列は残るが、旧コードは参照しない
-- rollback後の注意: 新しいコードで「消費済みの分を除いて」登録した購入を、旧コードで取り消すと全量を引くため、残数が少なく出ることがある（0未満にはならない）。在庫のなおしで直せる
+- rollback後の注意: 旧コードで過去の購入を取り消すと数量の全量を引くため、残数が少なく出ることがある（0未満にはならない）。在庫のなおしで直せる
+- rollback後に再反映する場合: 旧コードは基準と `stock_counted_at` を更新しない。新しいコードは、基準からの計算が現在の残数と0.05より多くずれていれば、現在の補正値を基準に取り直す
 - rollback不能条件: なし
 
 ## Health・テスト
 
 - health contract変更: なし
 - 実施テスト（Claude、2026-12-25、アプリ側PCのDocker。使い捨てのPostgreSQL 16を使用。本番への接続なし）:
-  - **修正前の再現**: 追加したテスト12件を修正前のコードで実行し、8件が失敗することを確認。残り4件は従来から正しい動作（在庫が切れていない、今日の購入、数えた日より前の購入、休止中）の維持確認
-  - **全テスト**: `apps/api` 260件すべて成功（38ファイルを5つの独立したDBに分けて並列実行、`TZ=Asia/Tokyo`）。手動登録・候補確定・夜間バッチの3経路、登録順の違い、訂正・取り消しを含む
+  - **修正前の再現**: 1回目の提出分のテスト12件は、修正前（`852f5ef`）のコードで8件が失敗。差し戻し対応で追加した8件は、`f338c1d` のコードで5件が失敗（残り3件は維持確認）
+  - **全テスト**: `160f3a9` で `apps/api` 268件すべて成功（38ファイルを5つの独立したDBに分けて並列実行、`TZ=Asia/Tokyo`）
   - **既存テストの変更**: 5件で、前日や2020年の日付の購入が全量加算される前提だったため、日付を当日に変えた。検証の目的（二重加算しない、確定し直せる等）と期待値は変えていない
   - **型チェック**: `apps/api` の `tsc --noEmit` でエラー0
   - **migration**: 全migration適用後のDBと `schema.prisma` の差分なし
-  - **Docker build**: `f338c1d` を `git archive` で取り出した build context で成功
-  - **コンテナ起動**: runtime image を空のDBに接続して起動し、migration 19件適用、`GET /health` 200。API経由で5日前の購入1個を登録 → 残数0.5・`applied_stock_qty` 0.5、取り消し → 残数0 を確認
+  - **Docker build**: `160f3a9` を `git archive` で取り出した build context で成功
+  - **コンテナ起動**: runtime image を空のDBに接続して起動し、migration 19件適用、`GET /health` 200。API経由で SH031-B01 の操作（10日前を登録 → 0、5日前を登録 → 1、10日前を取り消し → 0.5）を確認
   - 検証用のコンテナ・ネットワーク・image・DBはすべて削除済み
 - 未実施: 旧imageを新しい列のあるDBで起動する rollback の実演、本番データでの試算
 
@@ -148,8 +151,21 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 ## 既知の制約
 
-- 計算には現在の消費ペースを使う。過去にペースを変えた品目や、休止・再開をした品目では、昔の購入の加算量に誤差が出ることがある（加算量は0以上、購入数量以下に収まる）
-- 残数0として登録された購入の数量を後から増やすと、増やした分がそのまま加わる
+- 反映前に登録済みの購入と、数えなおし・消費ペースの変更・休止からの再開より前に登録した購入は、取り消し・訂正のときにたどり直せず、従来どおり数量の差だけを増減する
+- 基準より前の日付の購入は、基準の日に加わったものとして計算する（数えなおした値に含まれていたかを判断できないため）
+
+## 差し戻しへの対応（1回目、2026-12-25。`f338c1d` → `160f3a9`）
+
+差分は `apps/api/prisma/`（schema・migrationの置き換え）、`apps/api/src/services/stockCalc.ts`、`candidateIntake.ts`、`routes/purchases.ts`、テスト1ファイル（`purchaseBackdate.http.test.ts`）。依存・設定の変更なし。
+
+- **SH031-B01（過去購入の取り消し時の在庫計算）**: 登録時の加算量は、他の購入が消費を引き受けている間だけ正しい値であり、消費期間が重なる購入を取り消すと合わなくなる。
+  加算量を記録する方式をやめ、基準から購入をたどり直す方式に変えた。取り消し・数量訂正・取込候補の取り消しで共通の関数（`changeCountedPurchaseQty`）を使う
+- 回帰テスト（すべて `f338c1d` で失敗し、修正後に成功）:
+  - 指摘のケース（10日前・5日前を登録し、10日前を取り消す → 0.5）
+  - 数量訂正（20日前の2個を1個に → 0.5、2個に戻す → 1）
+  - 取込候補の確定の取り消し、夜間バッチで反映した購入の取り消し
+  - 登録・訂正・取り消しをランダムな順で行う25通り（各8操作）で、操作ごとに、残った購入から別の方法（1日ずつ消費を進める）で求めた残数と一致すること
+- 維持確認のテスト: 数えなおす前の購入の取り消しで残数が変わらない、消費ペースの変更後の登録と取り消しで元の残数へ戻る、列の追加前に登録された購入の取り消し
 
 ## 提出前セルフチェック
 
@@ -169,11 +185,11 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 未確認・該当なしの理由:
 - dependency: 変更なし
-- `tools/review_notice_preflight.ps1`: 未実行（アプリ側PCにPowerShell 7が無いため）。VPS管理側での実行をお願いしたい
+- `tools/review_notice_preflight.ps1`: アプリ側PCでは未実行（PowerShell 7が無いため）。1回目の提出分はVPS管理側で実行され、blocker 0件
 
 ## レビュー・承認の記録
 
 - app owner: 修正・プッシュ・本通知書の作成を了承（2026-12-25）。production反映は未承認
-- VPS review: 未
+- VPS review: 1回目 blocked（2026-12-25、`f338c1d`、SH031-B01）→ 対応済み（上記「差し戻しへの対応」）。再レビュー待ち
 - production approval: 未承認
 - client配信 approval: 未承認
