@@ -135,9 +135,8 @@ model PurchaseLog {
   shippedAt            DateTime? @map("shipped_at") @db.Date
   inventoryEffectiveAt DateTime? @map("inventory_effective_at") @db.Date
   countedInInventory   Boolean   @default(false) @map("counted_in_inventory")
-  // 在庫に実際に足した量（過去日付の購入は消費済みの分を除くため qty より小さくなる）。
-  // null は未反映、または全量を足していた 2026-12 以前の購入
-  appliedStockQty      Float?    @map("applied_stock_qty")
+  // 在庫に加えた日時。null は未反映、またはこの列の追加前に反映済みの購入
+  stockCountedAt       DateTime? @map("stock_counted_at")
   createdAt            DateTime  @default(now()) @map("created_at")
   updatedAt            DateTime  @updatedAt @map("updated_at")
 
@@ -184,6 +183,10 @@ model ItemRuntimeState {
   manualOverrideAt       DateTime? @map("manual_override_at")
   manualOverrideByUserId String?   @map("manual_override_by_user_id")
   manualOverrideReason   String?   @map("manual_override_reason")
+  // 買い足し累積で在庫をたどり直すときの基準（残数が確かな最後の時点）。
+  // stock_counted_at がこの日時より後の購入だけを、基準の残数に加えて計算する
+  stockAnchorQty         Float?    @map("stock_anchor_qty")
+  stockAnchorAt          DateTime? @map("stock_anchor_at")
   snoozeUntil            DateTime? @map("snooze_until")
   lastNotificationReason String?   @map("last_notification_reason")
   lastNotificationAt     DateTime? @map("last_notification_at")

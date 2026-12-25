@@ -9,9 +9,7 @@ import {
   todayDateOnly,
   accumulatePurchaseIntoStock,
   lockItemForAccumulation,
-  adjustAccumulatedPurchaseQty,
-  appliedStockQtyAfterEdit,
-  appliedStockQtyOf,
+  changeCountedPurchaseQty,
 } from '../services/stockCalc';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -104,9 +102,9 @@ const purchaseRoutes: FastifyPluginAsync = async (app) => {
       // 買い足し累積: 「直前の推定残数＋今回の購入数」を手動補正値として積み上げる。
       // 未来日付でまだ counted でない購入は、夜間バッチが counted 化するタイミングで
       // 同様に積み上がる（services/stockCalc.ts の updateCountedInInventory 参照）
-      let appliedStockQty: number | null = null;
+      let stockCountedAt: Date | null = null;
       if (counted) {
-        appliedStockQty = await accumulatePurchaseIntoStock(
+        stockCountedAt = await accumulatePurchaseIntoStock(
           tx,
           data.itemId,
           req.auth.householdId,
@@ -133,7 +131,7 @@ const purchaseRoutes: FastifyPluginAsync = async (app) => {
           fulfillmentStatus: 'received',
           inventoryEffectiveAt: purchasedAt,
           countedInInventory: counted,
-          appliedStockQty,
+          stockCountedAt,
         },
       });
     });
@@ -166,14 +164,8 @@ const purchaseRoutes: FastifyPluginAsync = async (app) => {
       });
       if (!current) return { kind: 'not_found' as const };
 
-      let appliedStockQty = current.appliedStockQty;
-      if (data.qty !== current.qty && current.countedInInventory) {
-        appliedStockQty = appliedStockQtyAfterEdit(current, data.qty);
-        await adjustAccumulatedPurchaseQty(
-          tx,
-          current.itemId,
-          appliedStockQty - appliedStockQtyOf(current)
-        );
+      if (current.countedInInventory) {
+        await changeCountedPurchaseQty(tx, current, data.qty);
       }
 
       const updated = await tx.purchaseLog.update({
@@ -182,7 +174,6 @@ const purchaseRoutes: FastifyPluginAsync = async (app) => {
           qty: data.qty,
           price: data.price ?? null,
           note: data.note ?? null,
-          appliedStockQty,
         },
       });
 
@@ -218,15 +209,12 @@ const purchaseRoutes: FastifyPluginAsync = async (app) => {
       });
       if (!current) return { kind: 'not_found' as const };
 
-      await tx.purchaseLog.delete({ where: { id } });
-
-      // この購入が counted 済みで、買い足し累積により補正値へ加算されていた場合は、
-      // 補正値からも実際に足した量を差し引いて取り消す（誤登録の取り消し時に二重に残らないように）。
-      // ロック後に読み直した current を使うため、直前の編集で数量が変わっていても
-      // 常に最新の値で正しく差し戻される
+      // この購入が counted 済みなら、購入が無かったものとして在庫を計算し直す
+      // （たどり直すために購入行が必要なので、削除より先に行う）
       if (current.countedInInventory) {
-        await adjustAccumulatedPurchaseQty(tx, current.itemId, -appliedStockQtyOf(current));
+        await changeCountedPurchaseQty(tx, current, 0);
       }
+      await tx.purchaseLog.delete({ where: { id } });
 
       await refreshStockSnapshotForItem(current.itemId, tx);
       return { kind: 'ok' as const };

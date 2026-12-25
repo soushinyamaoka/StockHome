@@ -14,8 +14,8 @@
 // 買い足し累積: counted 化する購入は「直前の推定残数＋今回の購入数」を manual_override_qty
 // として積み上げる（setManualOverrideQty）。購入のたびに残数を上書きするのではなく、
 // 既存の在庫に買い足した分を足していく（手動・Gmail取込確定・夜間バッチ経由の全ルート共通）。
-// 過去の日付の購入は、購入日から今日までに消費した分を除いて足す（purchaseIncrement）。
-// 実際に足した量は purchase_logs.applied_stock_qty に残し、訂正・取消で使う。
+// 過去の日付の購入は、購入日から今日までに消費した分を除いて足す（loadStockReplay）。
+// 登録・訂正・取消のたびに、残数が確かな最後の時点（stock_anchor）から購入をたどり直す。
 // 数え直したい場合は既存の「在庫補正」機能（correctionInputSchema）で実数を設定する
 import type { Item, ItemRuntimeState, PurchaseLog, Prisma } from '@prisma/client';
 import { DEFAULTS } from '@stockhome/shared';
@@ -77,11 +77,12 @@ function consumptionToday(item: Item, today: Date): Date {
 // 補正値として積み上げるため override が常に最新となるが、念のためのフォールバックとして
 // 万一 override 側が更新されないまま古い状態で残った場合でも、より新しい購入があれば
 // そちらを優先する（例: 外部要因で override 更新が失敗した場合等）。
-// counted は、購入の積み上げではなく、利用者が数えた値などを起点にしているとき true
+// counted は、購入の積み上げではなく、利用者が数えた値などを起点にしているとき true。
+// fromOverride は、補正値を起点にしているとき true（false は購入が起点）
 function resolveStockOrigin(
   item: ItemWithState,
   latestPurchase: PurchaseLog | null
-): (StockEvent & { counted: boolean }) | null {
+): (StockEvent & { counted: boolean; fromOverride: boolean }) | null {
   const state = item.runtimeState;
   if (state?.manualOverrideQty != null && state.manualOverrideAt != null) {
     // 補正の基準日（JSTのカレンダー日付、todayDateOnlyと同じ丸め方に揃える）。
@@ -93,11 +94,12 @@ function resolveStockOrigin(
         date,
         qty: state.manualOverrideQty,
         counted: !isAccumulatedOverrideReason(state.manualOverrideReason),
+        fromOverride: true,
       };
     }
   }
   return latestPurchase
-    ? { date: latestPurchase.purchasedAt, qty: latestPurchase.qty, counted: false }
+    ? { date: latestPurchase.purchasedAt, qty: latestPurchase.qty, counted: false, fromOverride: false }
     : null;
 }
 
@@ -301,10 +303,10 @@ export async function setManualOverrideQty(
   qty: number,
   byUserId: string | null,
   reason: string
-): Promise<void> {
+): Promise<ItemRuntimeState> {
   const rounded = Math.max(0, Math.round(qty * 100) / 100);
   const now = new Date();
-  await tx.itemRuntimeState.upsert({
+  return tx.itemRuntimeState.upsert({
     where: { itemId },
     create: {
       householdId,
@@ -358,61 +360,107 @@ function simulateRemaining(
   return level;
 }
 
-// 購入を1件加えることで、現時点の残数がいくつ増えるかを返す（0以上 qty 以下）。
-// 在庫が切れていた期間があると、購入日から今日までの消費分だけ qty より小さくなる
-async function purchaseIncrement(
+// 在庫をたどり直すときの基準と、それ以降に在庫へ加えた購入
+interface StockReplay {
+  // 残数が確かな最後の時点。null は、最初の購入より前（在庫なし）から始める
+  anchor: { qty: number; at: Date } | null;
+  purchases: (StockEvent & { id: string })[];
+  daysPerUnit: number;
+  end: Date;
+  // 現在の推定残数の起点
+  origin: ReturnType<typeof resolveStockOrigin>;
+}
+
+// 基準からの計算と現在の推定残数の差が、この値を超えたら基準を取り直す
+const REPLAY_TOLERANCE = 0.05;
+
+// 保存済みの基準と、その後に加えた購入（stock_counted_at が基準より後）を読み込む。
+// 次の場合は保存済みの基準が使えないため、現在の補正値を新しい基準にする
+// （それまでの購入は基準の残数に含まれているものとして扱う）:
+//   - 利用者が数えなおした
+//   - 消費ペースの変更・休止と再開・この仕組みの導入前の登録などで、計算が現在の残数と合わない
+async function loadStockReplay(
   tx: Prisma.TransactionClient,
-  itemId: string,
-  purchase: StockEvent
-): Promise<number> {
+  itemId: string
+): Promise<StockReplay | null> {
   const item = await tx.item.findUnique({ where: { id: itemId }, include: { runtimeState: true } });
-  if (!item) return purchase.qty;
+  if (!item) return null;
   const latestPurchase = await getLatestCountedPurchase(tx, itemId);
   const origin = resolveStockOrigin(item, latestPurchase);
+  const state = item.runtimeState;
+  const stored =
+    state?.stockAnchorQty != null && state.stockAnchorAt != null
+      ? { qty: state.stockAnchorQty, at: state.stockAnchorAt }
+      : null;
 
-  let start: StockEvent | null = origin;
-  let known: StockEvent[] = [];
-  if (origin && purchase.date < origin.date && !origin.counted) {
-    // 起点が前回の購入登録で作られた値の場合、それより前の経過は起点からは分からない。
-    // 最後に数えた時点（無ければ最初の購入）から、登録済みの購入をたどり直して増分を出す
-    const count = await tx.stockCorrectionLog.findFirst({
-      where: { itemId },
-      orderBy: { correctedAt: 'desc' },
-    });
-    start = count ? { date: jstDateOnly(count.correctedAt), qty: count.correctedQty } : null;
-    known = (
+  const replay: StockReplay = {
+    anchor: stored,
+    purchases: (
       await tx.purchaseLog.findMany({
         where: {
           itemId,
           countedInInventory: true,
-          // 数える前に登録済みの購入は、数えた値に含まれている
-          ...(count ? { createdAt: { gt: count.correctedAt } } : {}),
+          stockCountedAt: stored ? { gt: stored.at } : { not: null },
         },
-        select: { purchasedAt: true, inventoryEffectiveAt: true, qty: true },
       })
-    ).map((p) => ({ date: p.inventoryEffectiveAt ?? p.purchasedAt, qty: p.qty }));
+    ).map((p) => ({ id: p.id, date: p.inventoryEffectiveAt ?? p.purchasedAt, qty: p.qty })),
+    daysPerUnit: item.daysPerUnit > 0 ? item.daysPerUnit : 1,
+    end: consumptionToday(item, todayDateOnly()),
+    origin,
+  };
+  if (!origin) return replay;
+
+  const current = calculateStock(item, latestPurchase).estimatedRemainingQty ?? 0;
+  if (origin.counted || Math.abs(replayRemaining(replay, replay.purchases) - current) > REPLAY_TOLERANCE) {
+    // 起点が補正値ならその日時を境にする。購入が起点（補正値の無い古い品目）なら購入日を境にする
+    const at = origin.fromOverride ? state!.manualOverrideAt! : origin.date;
+    replay.anchor = { qty: origin.qty, at };
+    replay.purchases = [];
   }
-
-  const end = consumptionToday(item, todayDateOnly());
-  const daysPerUnit = item.daysPerUnit > 0 ? item.daysPerUnit : 1;
-  const increment =
-    simulateRemaining(start, [...known, purchase], daysPerUnit, end) -
-    simulateRemaining(start, known, daysPerUnit, end);
-  return Math.round(increment * 100) / 100;
+  return replay;
 }
 
-// 購入を取り消すときに在庫から引く量。列が無かった頃の購入は全量を足していたため qty とみなす
-export function appliedStockQtyOf(purchase: { qty: number; appliedStockQty: number | null }): number {
-  return purchase.appliedStockQty ?? purchase.qty;
+function replayRemaining(replay: StockReplay, purchases: StockEvent[]): number {
+  const start = replay.anchor
+    ? { date: jstDateOnly(replay.anchor.at), qty: replay.anchor.qty }
+    : null;
+  return simulateRemaining(start, purchases, replay.daysPerUnit, replay.end);
 }
 
-// 購入数量を newQty に訂正したあとの「在庫に足した量」。登録時に消費済みとした分は変えない
-export function appliedStockQtyAfterEdit(
-  purchase: { qty: number; appliedStockQty: number | null },
+// 在庫に加えた購入の数量を newQty に変えたときの補正値を書き込む（取り消しは newQty=0）。
+// 基準から購入をたどり直すため、消費期間が重なる他の購入が消費を引き受け直す分も反映される。
+// 手動の在庫補正で設定された値には触れない。manual_override_at は更新しない
+// （訂正であって新しい買い足しではないため、消費の起算日を動かさない）。
+// 購入行の更新・削除と同じ transaction で、先に lockItemForAccumulation を取ってから呼ぶこと
+export async function changeCountedPurchaseQty(
+  tx: Prisma.TransactionClient,
+  purchase: { id: string; itemId: string; qty: number },
   newQty: number
-): number {
-  const consumed = purchase.qty - appliedStockQtyOf(purchase);
-  return Math.max(0, Math.round((newQty - consumed) * 100) / 100);
+): Promise<void> {
+  if (newQty === purchase.qty) return;
+  const state = await tx.itemRuntimeState.findUnique({ where: { itemId: purchase.itemId } });
+  if (state?.manualOverrideQty == null || !isAccumulatedOverrideReason(state.manualOverrideReason)) return;
+
+  const replay = await loadStockReplay(tx, purchase.itemId);
+  if (!replay?.origin || !replay.purchases.some((p) => p.id === purchase.id)) {
+    // 基準の残数に含まれている購入は、たどり直せないため数量の差だけを増減する
+    await adjustAccumulatedPurchaseQty(tx, purchase.itemId, newQty - purchase.qty);
+    return;
+  }
+  const remaining = replayRemaining(
+    replay,
+    replay.purchases.map((p) => (p.id === purchase.id ? { ...p, qty: newQty } : p))
+  );
+  // 補正値は起算日時点の量で持つため、起算日から今日までの消費分を足し戻す
+  const elapsedDays = Math.max(0, diffDays(replay.end, replay.origin.date));
+  await tx.itemRuntimeState.update({
+    where: { itemId: purchase.itemId },
+    data: { manualOverrideQty: roundQty(remaining + elapsedDays / replay.daysPerUnit) },
+  });
+}
+
+function roundQty(qty: number): number {
+  return Math.round(qty * 10000) / 10000;
 }
 
 // 買い足し累積で設定した補正値かどうか（購入取消時の差し戻し判定に使う）
@@ -464,8 +512,8 @@ export async function lockItemForAccumulation(tx: Prisma.TransactionClient, item
 // 買い足し累積の一連処理（ロック→現時点の推定残数取得→積み上げ書き込み）をまとめた関数。
 // 呼び出し元は、購入行の作成と同一トランザクション（tx）内でこれを呼ぶことで、
 // 「購入は作成されたが積み上げは書き込まれない」という不整合（VPS管理レビューB01）を防ぐ。
-// effectiveDate は購入が在庫に加わった日。戻り値（実際に足した量）は、呼び出し元が
-// 購入行の appliedStockQty に保存すること
+// effectiveDate は購入が在庫に加わった日。戻り値（在庫に加えた日時）は、呼び出し元が
+// 購入行の stockCountedAt に保存すること
 export async function accumulatePurchaseIntoStock(
   tx: Prisma.TransactionClient,
   itemId: string,
@@ -474,12 +522,20 @@ export async function accumulatePurchaseIntoStock(
   byUserId: string | null,
   reason: string,
   effectiveDate: Date
-): Promise<number> {
+): Promise<Date> {
   await lockItemForAccumulation(tx, itemId);
-  const baseQty = await getCurrentEstimatedRemainingQty(tx, itemId);
-  const appliedQty = await purchaseIncrement(tx, itemId, { date: effectiveDate, qty: purchaseQty });
-  await setManualOverrideQty(tx, itemId, householdId, baseQty + appliedQty, byUserId, reason);
-  return appliedQty;
+  const replay = await loadStockReplay(tx, itemId);
+  if (!replay) throw new Error('品目が見つかりません');
+  const remaining = replayRemaining(replay, [
+    ...replay.purchases,
+    { date: effectiveDate, qty: purchaseQty },
+  ]);
+  const state = await setManualOverrideQty(tx, itemId, householdId, remaining, byUserId, reason);
+  await tx.itemRuntimeState.update({
+    where: { itemId },
+    data: { stockAnchorQty: replay.anchor?.qty ?? null, stockAnchorAt: replay.anchor?.at ?? null },
+  });
+  return state.manualOverrideAt!;
 }
 
 interface PendingPurchase {
@@ -519,7 +575,7 @@ export async function processPendingPurchasesForItem(
 
   // 積み上げは counted 化より先に行う（後にすると、今回の購入自身を計算の起点に拾ってしまう）
   for (const purchase of stillPending) {
-    const appliedStockQty = await accumulatePurchaseIntoStock(
+    const stockCountedAt = await accumulatePurchaseIntoStock(
       tx,
       itemId,
       purchase.householdId,
@@ -530,7 +586,7 @@ export async function processPendingPurchasesForItem(
     );
     await tx.purchaseLog.update({
       where: { id: purchase.id },
-      data: { countedInInventory: true, appliedStockQty },
+      data: { countedInInventory: true, stockCountedAt },
     });
   }
   return stillPending.length;

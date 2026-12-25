@@ -15,8 +15,7 @@ import {
   todayDateOnly,
   accumulatePurchaseIntoStock,
   lockItemForAccumulation,
-  adjustAccumulatedPurchaseQty,
-  appliedStockQtyOf,
+  changeCountedPurchaseQty,
 } from './stockCalc';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -281,10 +280,10 @@ export async function createPurchaseLogFromCandidate(
       );
     }
 
-    let appliedStockQty: number | null = null;
+    let stockCountedAt: Date | null = null;
     if (counted) {
       // 買い足し累積: 「直前の推定残数＋今回の購入数」を手動補正値として積み上げる
-      appliedStockQty = await accumulatePurchaseIntoStock(
+      stockCountedAt = await accumulatePurchaseIntoStock(
         tx,
         matchedItemId,
         candidate.householdId,
@@ -314,7 +313,7 @@ export async function createPurchaseLogFromCandidate(
         shippedAt: mailDate,
         inventoryEffectiveAt,
         countedInInventory: counted,
-        appliedStockQty,
+        stockCountedAt,
       },
     });
     const updated = await tx.importOrderCandidate.update({
@@ -383,10 +382,10 @@ export async function unconfirmImportCandidate(
       });
 
       if (currentPurchase) {
-        await tx.purchaseLog.delete({ where: { id: currentPurchase.id } });
         if (currentPurchase.countedInInventory) {
-          await adjustAccumulatedPurchaseQty(tx, currentPurchase.itemId, -appliedStockQtyOf(currentPurchase));
+          await changeCountedPurchaseQty(tx, currentPurchase, 0);
         }
+        await tx.purchaseLog.delete({ where: { id: currentPurchase.id } });
         await refreshStockSnapshotForItem(currentPurchase.itemId, tx);
         reversedPurchaseId = currentPurchase.id;
       }
