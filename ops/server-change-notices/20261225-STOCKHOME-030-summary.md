@@ -28,7 +28,7 @@ production_change: required
 
 vps_management_handoff: required
 
-deployment_status: not_started
+deployment_status: applied
 
 ## 変更概要
 
@@ -182,7 +182,15 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 ## レビュー・承認の記録
 
-- app owner: 5件の修正とプッシュ・本通知書の作成を了承（2026-12-25）。production反映は未承認
-- VPS review: 1回目 blocked（2026-12-25、`5c66dda`、SH030-B01・SH030-B02）→ 対応済み（上記「差し戻しへの対応」）。再レビュー待ち
-- production approval: 未承認
+- app owner: 5件の修正とプッシュ・本通知書の作成を了承（2026-12-25）。production反映はVPS管理側で実施
+- VPS review: 1回目 blocked（2026-12-25、`5c66dda`、SH030-B01・SH030-B02）→ 対応済み（上記「差し戻しへの対応」）→ production反映まで完了
+- production反映: VPS管理側が 2026-12-25 10:33 JST に `852f5ef` を反映。直前のDB backup、migration 18件、アラート中15件への時刻設定、`/health` 200、起動エラーログ0件の報告を受領。夜間バッチとGAS取込の確認は同日 21:15 JST に予定
 - client配信 approval: 未承認（反映後に別途）
+
+## 反映後のアプリ側確認（read-only、2026-12-25）
+
+- 稼働中のimage tagは `git-852f5ef…`、再起動0回
+- `GET /health` 200、認証なしの `GET /api/items`・`GET /api/stocks` 401、`POST /api/auth/register` 404
+- `stock_snapshots` 33行のうちアラート中15行すべてに `push_notified_at` があり、非アラートの行には無い
+- 書き込み操作は行っていない
+- 未確認: 当夜の夜間バッチ、実端末でのパスワード変更・候補の確定
