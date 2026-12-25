@@ -6,7 +6,7 @@ record_type: client_release
 
 app: stockhome
 
-status: approved（配信前）
+status: delivered（2026-12-25、配信済み。Android端末での確認待ち）
 
 created_by: Claude
 
@@ -43,4 +43,14 @@ related_notice_id: 20261225-STOCKHOME-030（新規登録APIの廃止ほか。202
 
 ## 実施結果
 
-（配信後に記録）
+実施前に `env:list` で `preview` の `EXPO_PUBLIC_API_BASE_URL`・`EXPO_PUBLIC_NOTICES_FEED_URL` の存在を確認（値は表示していない）。mobileの型チェック（テスト以外）エラー0、単体テスト62件成功。
+
+- `eas update --branch default --environment preview --platform ios`
+  - group `be48614e-8812-4534-bd61-c66917082003`（iOS update `01a2aada-7131-7e1f-a687-841b88c24329`）、runtime `exposdk:58.0.0`
+- `eas update --branch android-internal --environment preview --platform android`
+  - group `061666ac-b28a-4c30-aa06-5f849653ffc2`（Android update `01a2aadb-193b-77f0-ad66-863cac0dc173`）、runtime `exposdk:58.0.0`
+- EAS記録のcommit `5d250ed*`（`*`は未追跡の`ops/production-db-operations/`によるもの）
+- bundle確認: iOS・Androidのローカルbundleとも、`stockhome.homehub-tools.dedyn.io`・`console.homehub-tools.dedyn.io` が各1件、`10.0.2.2:4002` と `/api/auth/register` が0件。配信直後に `GET /health` 200
+- **iOSの扱い**: 配信の途中で app owner から「iosはもう不要です」との連絡。その時点でiOS分は配信済みだったため、そのまま残した（取り消しはしていない）。以後の client release は Android のみを対象とする
+- 利用者端末での確認: 未
+- production API、DB、GAS、VPS設定の変更はなし

@@ -39,6 +39,8 @@ runtime-contract の対象には含めず、StockHomeアプリ側でこのディ
 - 配信のたびに`apps/mobile/src/lib/clientRelease.ts`の番号・配信日をそのclient releaseに
   合わせてから`eas update`する（設定画面の「アプリの版」に表示され、利用者が開き直し済みかを
   確かめる手段になる。2026-11-06、client release 016で導入）。
+- **配信対象はAndroid（`android-internal`）のみ**（2026-12-25、app ownerの指示によりiOSへの配信は終了。
+  iOSの最後の配信は`20261225-STOCKHOME-019`）。
 - 配信後は同じfileに実施結果（update group ID、配信時刻、対象端末での反映確認結果）を
   追記する。
 
