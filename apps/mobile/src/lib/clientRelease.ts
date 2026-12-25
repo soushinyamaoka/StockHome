@@ -1,6 +1,6 @@
 // 端末で動いている版を利用者が確かめられるよう、設定画面に表示する。
 // client release（ops/client-releases/）を配信するたびに、その番号と配信日へ更新する
-export const CLIENT_RELEASE = { number: '018', deliveredOn: '2026-12-10' } as const;
+export const CLIENT_RELEASE = { number: '019', deliveredOn: '2026-12-25' } as const;
 
 export function clientReleaseLabel(): string {
   const [, month, day] = CLIENT_RELEASE.deliveredOn.split('-');
