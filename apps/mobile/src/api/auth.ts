@@ -19,16 +19,6 @@ export async function loginRequest(email: string, password: string): Promise<Aut
   return res.data;
 }
 
-export async function registerRequest(input: {
-  email: string;
-  password: string;
-  name: string;
-  householdName?: string;
-}): Promise<AuthResponse> {
-  const res = await api.post('/api/auth/register', input);
-  return res.data;
-}
-
 export async function fetchMe(): Promise<{ user: AuthUser }> {
   const res = await api.get('/api/auth/me');
   return res.data;

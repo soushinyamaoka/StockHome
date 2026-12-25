@@ -100,18 +100,13 @@ const importCandidateRoutes: FastifyPluginAsync = async (app) => {
       return reply.code(409).send({ message: 'この候補は無視済みです' });
     }
 
-    const purchase = await createPurchaseLogFromCandidate(
+    const { purchase, candidate: updated } = await createPurchaseLogFromCandidate(
       candidate,
       data.matchedItemId,
       req.auth.userId,
       'gmail_auto',
       data.price ?? undefined
     );
-
-    const updated = await prisma.importOrderCandidate.update({
-      where: { id },
-      data: { candidateStatus: 'confirmed', matchedItemId: data.matchedItemId },
-    });
 
     return {
       candidate: serializeCandidate(updated),
@@ -128,10 +123,15 @@ const importCandidateRoutes: FastifyPluginAsync = async (app) => {
     });
     if (!candidate) return reply.code(404).send({ message: '取込候補が見つかりません' });
 
-    const updated = await prisma.importOrderCandidate.update({
-      where: { id },
+    // 確定済みを無視にすると、購入履歴だけが残って取り消せなくなるため拒否する
+    const result = await prisma.importOrderCandidate.updateMany({
+      where: { id, candidateStatus: { notIn: ['confirmed', 'auto_confirmed'] } },
       data: { candidateStatus: 'ignored' },
     });
+    if (result.count === 0) {
+      return reply.code(409).send({ message: 'この候補は既に確定済みです' });
+    }
+    const updated = await prisma.importOrderCandidate.findUniqueOrThrow({ where: { id } });
     return { candidate: serializeCandidate(updated) };
   });
 

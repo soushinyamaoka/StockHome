@@ -5,7 +5,7 @@
 //   - 発送メール受信時の ordered → shipped 昇格
 //   - 品名部分一致による自動確定（1件一致時のみ）
 //   - 候補確定時の purchase_log 反映（Section 11.3, 11.4）
-import type { ImportOrderCandidate, Prisma } from '@prisma/client';
+import type { ImportOrderCandidate, Prisma, PurchaseLog } from '@prisma/client';
 import { APP_CONFIG_KEYS, DEFAULTS, type BridgeCandidate } from '@stockhome/shared';
 import { appLogger, ERROR_KINDS, LOG_EVENTS, safeErr } from '../lib/logger';
 import { prisma } from '../lib/prisma';
@@ -19,6 +19,10 @@ import {
 } from './stockCalc';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+// 確定・無視が済んだ候補の状態。これらは取込処理や二度目の確定で上書きしない
+export const RESOLVED_CANDIDATE_STATUSES = ['confirmed', 'auto_confirmed', 'ignored'];
 
 // 取込候補の数量換算（過大カウント防止ガード付き）。
 // モデル: detected_qty=「セット数」, default_purchase_qty=「1セットの個数」→ qty = セット数 × 個数。
@@ -188,13 +192,16 @@ async function getDeliveryBufferDays(householdId: string): Promise<number> {
 // 候補から purchase_log を作成する（GAS createPurchaseLogFromImportCandidate 相当）
 // - qty は detected_qty(セット数) × default_purchase_qty(個数) に換算
 // - inventory_effective_at = メール日付 + 配送バッファ日数
+// - 候補の確定済みへの更新も同じトランザクションで行い、二度押しや途中失敗による
+//   二重登録を防ぐ。他の処理が先に確定・無視していた場合は 409 を投げる
 export async function createPurchaseLogFromCandidate(
   candidate: ImportOrderCandidate,
   matchedItemId: string,
   confirmedByUserId: string | null,
   sourceType: 'gmail_auto' | 'gmail_auto_confirmed',
-  priceOverride?: number | null
-) {
+  priceOverride?: number | null,
+  parseResult?: string
+): Promise<{ purchase: PurchaseLog; candidate: ImportOrderCandidate }> {
   const item = await prisma.item.findFirst({
     where: { id: matchedItemId, householdId: candidate.householdId, isActive: true },
   });
@@ -248,7 +255,17 @@ export async function createPurchaseLogFromCandidate(
   // 同時に走る手動購入・夜間バッチとも競合しない。
   // 積み上げは必ず購入行の作成より先に行うこと（後にすると、積み上げの残数計算が
   // 今作成したばかりの購入自身を「直前の購入」として拾ってしまい二重加算になる）
-  const log = await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
+    // ロック順序は unconfirmImportCandidate と同じ（候補行 → 品目行 → 購入行）
+    await lockCandidateForUpdate(tx, candidate.id);
+    const current = await tx.importOrderCandidate.findUnique({
+      where: { id: candidate.id },
+      select: { candidateStatus: true },
+    });
+    if (!current || RESOLVED_CANDIDATE_STATUSES.includes(current.candidateStatus)) {
+      throw Object.assign(new Error('この候補は既に確定済みか無視済みです'), { statusCode: 409 });
+    }
+
     if (counted) {
       // 買い足し累積: 「直前の推定残数＋今回の購入数」を手動補正値として積み上げる
       await accumulatePurchaseIntoStock(
@@ -261,7 +278,7 @@ export async function createPurchaseLogFromCandidate(
       );
     }
 
-    return tx.purchaseLog.create({
+    const purchase = await tx.purchaseLog.create({
       data: {
         householdId: candidate.householdId,
         itemId: matchedItemId,
@@ -282,12 +299,21 @@ export async function createPurchaseLogFromCandidate(
         countedInInventory: counted,
       },
     });
+    const updated = await tx.importOrderCandidate.update({
+      where: { id: candidate.id },
+      data: {
+        candidateStatus: sourceType === 'gmail_auto' ? 'confirmed' : 'auto_confirmed',
+        matchedItemId,
+        ...(parseResult !== undefined ? { parseResult } : {}),
+      },
+    });
+    return { purchase, candidate: updated };
   });
 
   if (counted) {
     await refreshStockSnapshotForItem(matchedItemId);
   }
-  return log;
+  return result;
 }
 
 // import_order_candidatesの1行を直列化するロック（S008-B02対応）。
@@ -414,7 +440,7 @@ async function tryAutoConfirmCandidate(
   importedByEmail: string | null | undefined,
   result: IntakeResult
 ) {
-  if (['confirmed', 'auto_confirmed', 'ignored'].includes(candidate.candidateStatus)) return;
+  if (RESOLVED_CANDIDATE_STATUSES.includes(candidate.candidateStatus)) return;
 
   let target = await findLearnedItemMapping(candidate.householdId, candidate.itemNameRaw);
   let note = '自動確定（学習: 過去の紐付けと一致）';
@@ -454,16 +480,20 @@ async function tryAutoConfirmCandidate(
     const confirmedUser = importedByEmail
       ? await prisma.user.findUnique({ where: { email: importedByEmail } })
       : null;
-    await createPurchaseLogFromCandidate(
-      candidate,
-      target.id,
-      confirmedUser?.id ?? null,
-      'gmail_auto_confirmed'
-    );
-    await prisma.importOrderCandidate.update({
-      where: { id: candidate.id },
-      data: { candidateStatus: 'auto_confirmed', matchedItemId: target.id, parseResult: note },
-    });
+    try {
+      await createPurchaseLogFromCandidate(
+        candidate,
+        target.id,
+        confirmedUser?.id ?? null,
+        'gmail_auto_confirmed',
+        undefined,
+        note
+      );
+    } catch (e) {
+      // 自動確定の直前に利用者が確定・無視した場合は、利用者の操作を優先する
+      if ((e as { statusCode?: number }).statusCode === 409) return;
+      throw e;
+    }
     result.autoConfirmed++;
   } else if (multiSkip) {
     await prisma.importOrderCandidate.update({
@@ -561,10 +591,13 @@ async function processSingleCandidate(c: BridgeCandidate, result: IntakeResult) 
       where: { householdId, vendor: c.vendor, orderId: c.orderId, itemNameRaw: c.itemNameRaw },
     });
     if (existing) {
-      const resolved = ['confirmed', 'auto_confirmed', 'ignored'].includes(existing.candidateStatus);
-      if (!resolved && c.mailPhase === 'shipped' && existing.candidateStatus !== 'shipped') {
-        const upgraded = await prisma.importOrderCandidate.update({
-          where: { id: existing.id },
+      if (c.mailPhase === 'shipped') {
+        // 読み取り後に利用者が確定・無視した候補を shipped へ巻き戻さないよう、条件付きで更新する
+        const upgrade = await prisma.importOrderCandidate.updateMany({
+          where: {
+            id: existing.id,
+            candidateStatus: { notIn: [...RESOLVED_CANDIDATE_STATUSES, 'shipped'] },
+          },
           data: {
             candidateStatus: 'shipped',
             fulfillmentStatus: 'shipped',
@@ -576,9 +609,14 @@ async function processSingleCandidate(c: BridgeCandidate, result: IntakeResult) 
             priceSource: c.priceSource ?? existing.priceSource,
           },
         });
-        result.upgraded++;
-        await tryAutoConfirmCandidate(upgraded, c.importedByEmail, result);
-        return;
+        if (upgrade.count > 0) {
+          const upgraded = await prisma.importOrderCandidate.findUniqueOrThrow({
+            where: { id: existing.id },
+          });
+          result.upgraded++;
+          await tryAutoConfirmCandidate(upgraded, c.importedByEmail, result);
+          return;
+        }
       }
       result.duplicates++;
       return;
@@ -587,16 +625,19 @@ async function processSingleCandidate(c: BridgeCandidate, result: IntakeResult) 
 
   const mailDate = new Date(c.mailDate);
 
-  // 重複排除 3: vendor + imported_by_email + mail_date(日付) + raw_subject
-  // （order_id が取れないメールのフォールバック）
+  // 重複排除 3: vendor + imported_by_email + mail_date(JSTの日付) + raw_subject + item_name_raw
+  // （order_id が取れないメールのフォールバック。商品名を含めないと、1通に複数商品が
+  //   あるメールの2品目以降を重複と誤判定して捨ててしまう）
   if (!c.orderId && c.rawSubject) {
-    const dayStart = jstDateOnly(mailDate);
+    // jstDateOnly は JST の日付を UTC 0時で返すため、JST 0時の時刻へ直す
+    const dayStart = new Date(jstDateOnly(mailDate).getTime() - JST_OFFSET_MS);
     const dayEnd = new Date(dayStart.getTime() + MS_PER_DAY);
     const dup = await prisma.importOrderCandidate.findFirst({
       where: {
         vendor: c.vendor,
         importedByEmail: c.importedByEmail ?? null,
         rawSubject: c.rawSubject.substring(0, 300),
+        itemNameRaw: c.itemNameRaw ?? null,
         mailDate: { gte: dayStart, lt: dayEnd },
       },
     });

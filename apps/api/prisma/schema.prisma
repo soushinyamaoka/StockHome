@@ -161,6 +161,8 @@ model StockSnapshot {
   daysAlertNeeded         Boolean   @default(false) @map("days_alert_needed")
   qtyAlertNeeded          Boolean   @default(false) @map("qty_alert_needed")
   alertNeeded             Boolean   @default(false) @map("alert_needed")
+  // 今回のアラートをプッシュ対象として処理した日時。アラート解消・スヌーズ・通知OFFで夜間バッチが null に戻す
+  pushNotifiedAt          DateTime? @map("push_notified_at")
   updatedAt               DateTime  @updatedAt @map("updated_at")
 
   household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)

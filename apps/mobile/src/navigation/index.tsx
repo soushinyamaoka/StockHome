@@ -13,7 +13,6 @@ import { COLORS, FONTS, HEADER_OPTIONS, SPACING } from '../theme';
 import { navigationRef, notifyNavigationReady } from './navigationRef';
 
 import LoginScreen from '../screens/auth/LoginScreen';
-import RegisterScreen from '../screens/auth/RegisterScreen';
 import DashboardScreen from '../screens/DashboardScreen';
 import StockListScreen from '../screens/stocks/StockListScreen';
 import StockCorrectionScreen from '../screens/stocks/StockCorrectionScreen';
@@ -73,11 +72,6 @@ function AuthNavigator() {
   return (
     <AuthStack.Navigator screenOptions={{ ...HEADER_OPTIONS, headerShown: false }}>
       <AuthStack.Screen name="Login" component={LoginScreen} />
-      <AuthStack.Screen
-        name="Register"
-        component={RegisterScreen}
-        options={{ headerShown: true, title: 'アカウント作成' }}
-      />
     </AuthStack.Navigator>
   );
 }

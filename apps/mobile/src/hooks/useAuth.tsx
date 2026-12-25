@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import * as Notifications from 'expo-notifications';
-import { fetchMe, loginRequest, registerRequest, type AuthUser } from '../api/auth';
+import { fetchMe, loginRequest, type AuthUser } from '../api/auth';
 import { getStoredToken, setStoredToken, setUnauthorizedHandler } from '../api/client';
 import { navigateToStockItem, registerForPushNotifications } from '../lib/push';
 import { navigationRef, onNavigationReady } from '../navigation/navigationRef';
@@ -12,12 +12,6 @@ interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
-  register: (input: {
-    email: string;
-    password: string;
-    name: string;
-    householdName?: string;
-  }) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -95,16 +89,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await saveLastUser(res.user);
   }, []);
 
-  const register = useCallback(
-    async (input: { email: string; password: string; name: string; householdName?: string }) => {
-      const res = await registerRequest(input);
-      await setStoredToken(res.token);
-      setUser(res.user);
-      await saveLastUser(res.user);
-    },
-    []
-  );
-
   const logout = useCallback(async () => {
     await setStoredToken(null);
     await clearLastUser();
@@ -113,7 +97,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, logout }}>
       {children}
     </AuthContext.Provider>
   );

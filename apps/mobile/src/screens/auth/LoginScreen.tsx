@@ -6,24 +6,17 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
-import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useAuth } from '../../hooks/useAuth';
 import { Button } from '../../components/Button';
 import { TextField } from '../../components/TextField';
 import { NoticeBanner } from '../../components/NoticeBanner';
 import { COLORS, FONTS, RADIUS, SHADOW, SPACING } from '../../theme';
-import type { AuthStackParamList } from '../../navigation/types';
-
-type Nav = NativeStackNavigationProp<AuthStackParamList, 'Login'>;
 
 // 表紙: 生成りの紙にロゴと朱印。家庭の手帳をひらく入り口
 const LoginScreen: React.FC = () => {
   const { login } = useAuth();
-  const navigation = useNavigation<Nav>();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -78,12 +71,6 @@ const LoginScreen: React.FC = () => {
             placeholder="••••••••"
           />
           <Button title="ノートをひらく" onPress={onSubmit} loading={loading} />
-          <TouchableOpacity
-            style={{ marginTop: SPACING.lg, alignItems: 'center' }}
-            onPress={() => navigation.navigate('Register')}
-          >
-            <Text style={styles.registerLink}>新しい家庭ノートをつくる</Text>
-          </TouchableOpacity>
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -144,12 +131,6 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.lg,
     padding: SPACING.xl,
     ...SHADOW.card,
-  },
-  registerLink: {
-    fontFamily: FONTS.bold,
-    color: COLORS.indigo,
-    fontSize: 14,
-    textDecorationLine: 'underline',
   },
 });
 

@@ -257,17 +257,6 @@ export async function runDailyBatch(
       counted_updated: result.countedUpdated,
     });
 
-    // 「新規に」アラートになった品目を出すため、再計算前の状態を控える。
-    // stock_snapshot は再計算で上書きされるため、事前に読まないと前回値が失われる
-    const previousAlerts = new Map<string, boolean>(
-      (
-        await prisma.stockSnapshot.findMany({
-          where: options.householdId ? { householdId: options.householdId } : undefined,
-          select: { itemId: true, alertNeeded: true },
-        })
-      ).map((s) => [s.itemId, s.alertNeeded])
-    );
-
     // Step 2-3: 在庫再計算 & snapshot 更新
     const recalculated = await recalculateAllStocks(options.householdId);
     result.recalculated = recalculated.length;
@@ -300,9 +289,20 @@ export async function runDailyBatch(
     }
     result.alerts = targets.length;
 
-    // 前回 false → 今回 true の品目だけがプッシュ対象。
-    // 前回 snapshot が無い品目（新規登録直後など）も「新たに出た」として扱う
-    const newTargets = targets.filter((t) => previousAlerts.get(t.item.id) !== true);
+    // 通知対象から外れた品目（在庫回復・スヌーズ・通知OFF）は、次に対象へ戻ったとき
+    // もう一度プッシュするため、処理済みの印を消す
+    await prisma.stockSnapshot.updateMany({
+      where: {
+        pushNotifiedAt: { not: null },
+        itemId: { notIn: targets.map((t) => t.item.id) },
+        ...(options.householdId ? { householdId: options.householdId } : {}),
+      },
+      data: { pushNotifiedAt: null },
+    });
+
+    // まだプッシュしていない品目だけが対象。前回バッチ時の alert_needed との比較では、
+    // 日中の再計算で先にアラートになった品目やスヌーズ明けの品目を取りこぼす
+    const newTargets = targets.filter((t) => t.snapshot.pushNotifiedAt == null);
     result.newAlerts = newTargets.length;
 
     // 残日数の少ない順
@@ -421,6 +421,9 @@ export async function runDailyBatch(
         }
 
         const groups = groupNewAlertsByHouseholdUser(newTargets, membersByHousehold);
+        // 送り先の端末があるのに誰にも受け付けられなかった品目は、印を付けず翌晩に再送する
+        const failedItemIds = new Set<string>();
+        const handledItemIds = new Set<string>();
 
         for (const { householdId, userId, targets: list } of groups) {
           const title = `そろそろ切れそう（${list.length}件）`;
@@ -438,6 +441,8 @@ export async function runDailyBatch(
             );
             result.pushTargeted += push.targeted;
             result.pushAccepted += push.accepted;
+            const outcome = push.targeted > 0 && push.accepted === 0 ? failedItemIds : handledItemIds;
+            for (const t of list) outcome.add(t.item.id);
             logger.info({
               event: LOG_EVENTS.PUSH_DISPATCHED,
               job: 'daily_batch',
@@ -450,6 +455,7 @@ export async function runDailyBatch(
             });
           } catch (e) {
             // 1ユーザーの送信失敗で、残りのユーザーへの送信を止めない
+            for (const t of list) failedItemIds.add(t.item.id);
             logger.warn({
               event: LOG_EVENTS.PUSH_SEND_FAILED,
               error_kind: ERROR_KINDS.INTERNAL,
@@ -459,6 +465,17 @@ export async function runDailyBatch(
             });
           }
         }
+
+        await prisma.stockSnapshot.updateMany({
+          where: {
+            itemId: {
+              in: newTargets
+                .map((t) => t.item.id)
+                .filter((id) => handledItemIds.has(id) || !failedItemIds.has(id)),
+            },
+          },
+          data: { pushNotifiedAt: now },
+        });
       }
     } catch (e) {
       logger.warn({

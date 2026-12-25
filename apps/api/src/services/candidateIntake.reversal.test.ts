@@ -223,16 +223,12 @@ test('取り消した候補を同じ品目へ再確定すると新しい購入�
     assert.ok(unconfirmed);
     const { candidate: detected } = unconfirmed;
 
-    const newPurchase = await createPurchaseLogFromCandidate(
+    const { purchase: newPurchase, candidate: reconfirmed } = await createPurchaseLogFromCandidate(
       detected,
       scope.itemId,
       null,
       'gmail_auto'
     );
-    const reconfirmed = await prisma.importOrderCandidate.update({
-      where: { id: candidate.id },
-      data: { candidateStatus: 'confirmed', matchedItemId: scope.itemId },
-    });
 
     assert.notEqual(newPurchase.id, originalPurchase.id);
     assert.equal(newPurchase.importCandidateId, candidate.id);
