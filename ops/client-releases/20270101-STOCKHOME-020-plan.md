@@ -6,7 +6,7 @@ record_type: client_release
 
 app: stockhome
 
-status: approved（配信前）
+status: delivered（2027-01-01、配信済み。Android端末での確認待ち）
 
 created_by: Claude
 
@@ -37,3 +37,14 @@ related_notice_id: 20261225-STOCKHOME-031（同じcommitで作成。2027-01-01 0
 ## Approval
 
 - app owner: 承認（2027-01-01、Android向け（`android-internal`）への配信に「良いです」）
+
+## 実施結果
+
+実施前に `env:list` で `preview` の `EXPO_PUBLIC_API_BASE_URL`・`EXPO_PUBLIC_NOTICES_FEED_URL` の存在を確認（値は表示していない）。mobileの型チェック（テスト以外）エラー0、単体テスト65件成功、Androidのexport成功。
+
+- `eas update --branch android-internal --environment preview --platform android`
+  - group `67588609-384c-43f3-b914-4338818a17b0`（Android update `01a2ce2c-0916-78a3-b2ed-bbdeca542711`）、runtime `exposdk:58.0.0`
+- EAS記録のcommit `9381946*`（`*`は未追跡の`ops/production-db-operations/`によるもの）
+- bundle確認: `stockhome.homehub-tools.dedyn.io`・`console.homehub-tools.dedyn.io` が各1件、`10.0.2.2:4002` が0件。配信直後に `GET /health` 200
+- 利用者端末での確認: 未
+- production API、DB、GAS、VPS設定の変更はなし
