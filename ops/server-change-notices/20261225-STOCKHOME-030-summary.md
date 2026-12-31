@@ -28,7 +28,7 @@ production_change: required
 
 vps_management_handoff: required
 
-deployment_status: applied
+deployment_status: verified
 
 ## 変更概要
 
@@ -184,7 +184,7 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 - app owner: 5件の修正とプッシュ・本通知書の作成を了承（2026-12-25）。production反映はVPS管理側で実施
 - VPS review: 1回目 blocked（2026-12-25、`5c66dda`、SH030-B01・SH030-B02）→ 対応済み（上記「差し戻しへの対応」）→ production反映まで完了
-- production反映: VPS管理側が 2026-12-25 10:33 JST に `852f5ef` を反映。直前のDB backup、migration 18件、アラート中15件への時刻設定、`/health` 200、起動エラーログ0件の報告を受領。夜間バッチとGAS取込の確認は同日 21:15 JST に予定
+- production反映: VPS管理側が 2026-12-25 10:33 JST に `852f5ef` を反映。直前のDB backup、migration 18件、アラート中15件への時刻設定、`/health` 200、起動エラーログ0件の報告を受領。GAS取込は 2027-01-01 06:39 JST の定期実行で候補0件・エラー0件の報告を受領。夜間バッチは下記のアプリ側確認で成功を確認
 - client配信 approval: 未承認（反映後に別途）
 
 ## 反映後のアプリ側確認（read-only、2026-12-25）
@@ -194,3 +194,10 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 - `stock_snapshots` 33行のうちアラート中15行すべてに `push_notified_at` があり、非アラートの行には無い
 - 書き込み操作は行っていない
 - 未確認: 当夜の夜間バッチ、実端末でのパスワード変更・候補の確定
+
+## 夜間バッチの確認（read-only、2027-01-01）
+
+- `batch_run_status` の最新は 2026-12-31 19:55:01 JST の `success`（所要 1605ms、エラーなし）。031 反映前なので `852f5ef` での実行
+- プッシュの送信記録は 2026-12-25・12-29・12-31 の 19:55 JST 台にあり、すべて `ok`
+- 有効な品目でアラート中の14件: 通知オンの8件はすべて `push_notified_at` あり、残り6件は通知オフのため印なし（仕様どおり）
+- 書き込み操作は行っていない（production_change: none）

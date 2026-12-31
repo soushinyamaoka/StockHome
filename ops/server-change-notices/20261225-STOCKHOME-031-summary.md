@@ -28,7 +28,7 @@ production_change: required
 
 vps_management_handoff: required
 
-deployment_status: not_started
+deployment_status: applied
 
 ## 変更概要
 
@@ -207,7 +207,17 @@ secret値は記載していない。検証では使い捨ての値のみを使�
 
 ## レビュー・承認の記録
 
-- app owner: 修正・プッシュ・本通知書の作成を了承（2026-12-25）。production反映は未承認
-- VPS review: 1回目 blocked（2026-12-25、`f338c1d`、SH031-B01）→ `160f3a9` で解消。2回目 blocked（2026-12-25、`160f3a9`、SH031-B02）→ `00e3cb3` で対応。再レビュー待ち
-- production approval: 未承認
+- app owner: 修正・プッシュ・本通知書の作成を了承（2026-12-25）。production反映は条件付きで承認（030の確認が正常なこと。VPS管理側の台帳に記録）
+- VPS review: 1回目 blocked（2026-12-25、`f338c1d`、SH031-B01）→ `160f3a9` で解消。2回目 blocked（2026-12-25、`160f3a9`、SH031-B02）→ `00e3cb3` で対応 → production反映まで完了
+- production approval: 承認済み（条件付き、上記）
+- production反映: VPS管理側が 2027-01-01 07:05 JST に `00e3cb3` を反映。migration 19件完了、Health 200、起動エラー0件、残数の変化なし、DB backup・旧image保全済みの報告を受領。反映後の夜間バッチとGAS取込の確認は同日 21:15 JST に予定
 - client配信 approval: 未承認
+
+## 反映後のアプリ側確認（read-only、2027-01-01 07時台）
+
+- 稼働中のimage tagは `git-00e3cb3…`、再起動0回、エラーログ0件、`GET /health` 200
+- migration 19件すべて完了。`20261225190000_add_stock_replay_anchor` は 07:05:50 JST に適用
+- `stock_counted_at`・`stock_anchor_at`・`stock_anchor_qty` の3列があり（すべて nullable）、既存の91購入・37品目状態ではすべて null。`applied_stock_qty` は存在しない
+- `stock_snapshots` の最終更新は 2026-12-31 19:55 JST（反映前の夜間バッチ）で、反映による書き換えなし
+- 書き込み操作は行っていない（production_change: none）
+- 未確認: 反映後の夜間バッチ、新しい計算での実際の購入登録・取り消し
